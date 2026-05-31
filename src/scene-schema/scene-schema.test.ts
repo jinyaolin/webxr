@@ -41,6 +41,14 @@ describe("Vec3Schema", () => {
   it("rejects non-number members", () => {
     expect(Vec3Schema.safeParse([1, "2", 3]).success).toBe(false);
   });
+
+  it("rejects non-finite members (Infinity / -Infinity / NaN)", () => {
+    // z.number() accepts ±Infinity; an infinite transform would corrupt the
+    // scene graph, so .finite() must reject it before it reaches the engine.
+    expect(Vec3Schema.safeParse([Infinity, 0, 0]).success).toBe(false);
+    expect(Vec3Schema.safeParse([0, -Infinity, 0]).success).toBe(false);
+    expect(Vec3Schema.safeParse([0, 0, NaN]).success).toBe(false);
+  });
 });
 
 describe("TransformSchema", () => {
@@ -122,6 +130,18 @@ describe("TriggerSchema", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("rejects an infinite duration", () => {
+    // .nonnegative() alone allows Infinity; a gaze dwell that never fires (or
+    // a NaN dwell) must not slip past the gate.
+    expect(
+      TriggerSchema.safeParse({
+        on: "gaze",
+        duration: Infinity,
+        actions: [{ type: "loadScene", sceneId: "s" }],
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe("SceneSchema", () => {
@@ -148,6 +168,18 @@ describe("SceneSchema", () => {
   it("rejects a missing sceneId", () => {
     const { sceneId: _omit, ...rest } = validScene;
     expect(SceneSchema.safeParse(rest).success).toBe(false);
+  });
+
+  it("rejects an infinite asset-budget maxTextureMB", () => {
+    // .positive() allows Infinity; an unbounded texture budget is meaningless
+    // and could pass the asset-budget check vacuously, so .finite() gates it.
+    const result = SceneSchema.safeParse({
+      version: 1,
+      sceneId: "s",
+      entities: [{ id: "e", model: "m.glb", transform: { position: [0, 0, 0] } }],
+      assetBudget: { maxTextureMB: Infinity },
+    });
+    expect(result.success).toBe(false);
   });
 
   it("accepts an entity declaring an initial visibility", () => {
@@ -178,5 +210,12 @@ describe("ALLOWED_ACTION_TYPES", () => {
     expect([...ALLOWED_ACTION_TYPES].sort()).toEqual(
       ["loadScene", "playAnim", "playSound", "setVisible"].sort(),
     );
+  });
+
+  it("is derived from ActionSchema's union members (cannot drift from the schema)", () => {
+    // The discriminated union IS the whitelist, so the exported list must equal
+    // the `type` literal of every member, in declaration order.
+    const fromUnion = ActionSchema.options.map((member) => member.shape.type.value);
+    expect([...ALLOWED_ACTION_TYPES]).toEqual(fromUnion);
   });
 });

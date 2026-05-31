@@ -3,6 +3,7 @@ import type { SceneCatalog } from "../src/client/room-client-logic.js";
 import type { XrSceneHost } from "../src/runtime/fake-scene-runtime.js";
 import type { Vec3 } from "../src/scene-schema/scene-schema.js";
 import type { RuntimeEvent } from "../src/interpreter/interpret.js";
+import type { RoomPhase } from "../src/server/room-server-logic.js";
 
 /**
  * Browser counterpart to `WebSocketRoomClient` (the `ws` transport). Same thin
@@ -23,6 +24,7 @@ export class BrowserRoomClient {
 
   constructor(
     url: string,
+    roomId: string,
     playerId: string,
     host: XrSceneHost,
     catalog: SceneCatalog,
@@ -34,7 +36,11 @@ export class BrowserRoomClient {
       this.ws.addEventListener(
         "open",
         () => {
-          this.send(this.logic.join(position));
+          // The multi-room join carries the `roomId` the socket binds to thereafter.
+          // The pure brain only knows playerId/position — it's the in-room client,
+          // blind to which room it's in (mirroring how RoomServerLogic is blind to its
+          // own roomId), so the transport injects the id on the way out.
+          this.send({ ...this.logic.join(position), roomId });
           resolve();
         },
         { once: true },
@@ -70,6 +76,25 @@ export class BrowserRoomClient {
 
   get missingScenes(): readonly string[] {
     return this.logic.missingScenes;
+  }
+
+  /** The room's lobby phase (waiting/active), or undefined before the first roomPhase. */
+  get roomPhase(): RoomPhase | undefined {
+    return this.logic.roomPhase;
+  }
+
+  /** The room's host playerId, or null if hostless. */
+  get roomHost(): string | null {
+    return this.logic.roomHost;
+  }
+
+  /**
+   * Host action: leave the lobby so the room goes `active` (multi-room). The
+   * registry guards it — a non-host, or an already-active room, is a no-op — so
+   * pressing this when you're not the host simply does nothing.
+   */
+  start(): void {
+    this.send({ type: "start" });
   }
 
   close(): void {

@@ -74,17 +74,35 @@ export type DeployResolution =
   | { ok: true; projectId: string; version: number; scene: Scene }
   | { ok: false; projectId: string; block: DeployBlock };
 
+/**
+ * Why a project is absent from the deploy catalog. Either a per-project
+ * {@link DeployBlock} (it didn't resolve), or — when it *did* resolve but lost a
+ * runtime-sceneId race to an earlier project — a `scene_id_conflict`. The latter
+ * can only arise during catalog assembly (it needs the other projects' resolved
+ * sceneIds), so it is never produced by {@link resolveDeployable}, only here.
+ */
+export type CatalogExclusion =
+  | DeployBlock
+  | { reason: "scene_id_conflict"; sceneId: string; claimedBy: string };
+
 /** One project withheld from the deploy catalog, with the reason. */
 export interface ExcludedProject {
   projectId: string;
-  block: DeployBlock;
+  block: CatalogExclusion;
 }
 
 /** The deploy surface: only approved, valid scenes — plus an audit of what was withheld. */
 export interface DeployCatalog {
-  /** Deployable Scene content keyed by project id. Safe to feed a `SceneCatalog`. */
+  /**
+   * Deployable Scene content keyed by the approved scene's **runtime sceneId** —
+   * the id the room/client actually load by (`loadScene` targets, `currentScene`,
+   * the client `SceneCatalog`), NOT the authoring project id. A project's id and
+   * its scene's `sceneId` are independent (a project may rename its scene across
+   * versions), so the deploy surface must speak the runtime identity to feed a
+   * `SceneCatalog` and to answer the room's `canDeploy(sceneId)` gate correctly.
+   */
   catalog: Record<string, Scene>;
-  /** Every project NOT in `catalog`, with why (drafts, unapproved, invalid…). */
+  /** Every project NOT in `catalog`, with why (drafts, unapproved, invalid, sceneId-clash…). */
   excluded: ExcludedProject[];
 }
 
@@ -121,21 +139,40 @@ export function resolveDeployable(
 
 /**
  * Build the whole deploy surface from a (store, reviews) pair: every project that
- * resolves goes into `catalog`; every one that doesn't is recorded in `excluded`
- * with its reason. Iterates the repository's projects in id order, so the catalog
- * and the audit list are both deterministic.
+ * resolves goes into `catalog` **keyed by its approved scene's runtime sceneId**
+ * (the id the room/client load by — see {@link DeployCatalog}); every one that
+ * doesn't is recorded in `excluded` with its reason. Iterates the repository's
+ * projects in id order, so the catalog and the audit list are both deterministic.
+ *
+ * Because the key is the scene's `sceneId` (content) rather than the project id,
+ * two different approved projects can resolve to the *same* sceneId — a genuine
+ * deploy ambiguity. We do NOT silently let one overwrite the other (that would
+ * undermine this module's whole point of a structurally-trustworthy deploy
+ * surface): the first project in id order keeps the slot, and every later
+ * claimant is withheld with a typed `scene_id_conflict` naming the winner.
  */
 export function buildDeployCatalog(store: SceneStore, reviews: ReviewMap): DeployCatalog {
   const catalog: Record<string, Scene> = {};
   const excluded: ExcludedProject[] = [];
+  const claimedBy = new Map<string, string>(); // sceneId → winning projectId
 
   for (const projectId of Object.keys(store.scenes).sort()) {
     const resolution = resolveDeployable(store, reviews, projectId);
-    if (resolution.ok) {
-      catalog[resolution.projectId] = resolution.scene;
-    } else {
+    if (!resolution.ok) {
       excluded.push({ projectId: resolution.projectId, block: resolution.block });
+      continue;
     }
+    const sceneId = resolution.scene.sceneId;
+    const winner = claimedBy.get(sceneId);
+    if (winner !== undefined) {
+      excluded.push({
+        projectId: resolution.projectId,
+        block: { reason: "scene_id_conflict", sceneId, claimedBy: winner },
+      });
+      continue;
+    }
+    claimedBy.set(sceneId, resolution.projectId);
+    catalog[sceneId] = resolution.scene;
   }
 
   return { catalog, excluded };
@@ -164,14 +201,22 @@ export class PublishRegistry {
     this.reviews = reviews;
   }
 
-  /** The deploy verdict for one project. */
+  /** The deploy verdict for one project (the per-project *authoring* check). */
   resolve(projectId: string): DeployResolution {
     return resolveDeployable(this.store, this.reviews, projectId);
   }
 
-  /** True iff `projectId` has approved, valid content ready to serve. */
-  canDeploy(projectId: string): boolean {
-    return this.resolve(projectId).ok;
+  /**
+   * Whether the room may switch the whole room to this **runtime sceneId** — i.e.
+   * some approved + valid project resolves to it. This is the `SceneGate` the
+   * server consults during a switch, which speaks sceneId (`loadScene` targets,
+   * the client `SceneCatalog`, `currentScene`), so it deliberately keys on the
+   * scene's `sceneId`, NOT a project id — distinct from {@link resolve}, the
+   * per-project authoring lookup. Re-derives the catalog per call; a scene switch
+   * is rare (not per-frame), and a Phase 2 backend can cache it if needed.
+   */
+  canDeploy(sceneId: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.catalog().catalog, sceneId);
   }
 
   /** The full deploy surface (approved+valid catalog + excluded audit). */

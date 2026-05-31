@@ -1,0 +1,14 @@
+{
+  // The browser seam (web/) is NOT in the root tsconfig's `include`, so until now
+  // `npm run typecheck` never saw it — type errors in the page/transport/glb-adapter
+  // could land while `npm run verify` stayed green. This project mirrors the root's
+  // strict settings and scopes them to web/, so CI type-checks the seam too.
+  // (vitest browser-test config lives at the repo root and is checked separately.)
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // web/ uses Vitest globals only in xr-session.browser.test.ts (which also imports
+    // them explicitly); keep the same ambient types the root config grants.
+    "types": ["vitest/globals"]
+  },
+  "include": ["."]
+}

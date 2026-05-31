@@ -5,7 +5,7 @@ import {
   RoomServerLogic,
   ClientMessageSchema,
 } from "./room-server-logic.js";
-import type { ClientMessage, Directive, ServerMessage } from "./room-server-logic.js";
+import type { ClientMessage, Directive, ServerMessage, SceneGate } from "./room-server-logic.js";
 
 /**
  * The thin, un-unit-testable `ws` seam over `RoomServerLogic` (Phase 0 minimal
@@ -26,6 +26,12 @@ export interface RoomServerOptions {
   initialScene?: string;
   /** Handshake deadline; forwarded to `RoomServerLogic` (tests use a small one). */
   switchTimeoutMs?: number;
+  /**
+   * Deploy gate the room consults before switching scenes (核可後始可下發). Inject a
+   * `PublishRegistry` here to refuse switches to un-approved/invalid scenes;
+   * omitted means every scene is allowed (Phase 0 default).
+   */
+  gate?: SceneGate;
 }
 
 export class WebSocketRoomServer {
@@ -40,8 +46,8 @@ export class WebSocketRoomServer {
   readonly ready: Promise<void>;
 
   constructor(options: RoomServerOptions = {}) {
-    const { port = 0, roomId = "room", initialScene = "lobby", switchTimeoutMs } = options;
-    this.logic = new RoomServerLogic(roomId, initialScene, switchTimeoutMs);
+    const { port = 0, roomId = "room", initialScene = "lobby", switchTimeoutMs, gate } = options;
+    this.logic = new RoomServerLogic(roomId, initialScene, switchTimeoutMs, gate);
     this.wss = new WebSocketServer({ port });
     this.ready = new Promise((resolve) => {
       this.wss.once("listening", () => {
@@ -93,6 +99,18 @@ export class WebSocketRoomServer {
   private route(socket: WebSocket, msg: ClientMessage): void {
     switch (msg.type) {
       case "join": {
+        // Reconnect / duplicate for the same playerId: a previous socket may
+        // still be mapped (its `close` not yet fired, or a genuine reconnect on a
+        // fresh socket). Evict that stale socket BEFORE installing the new one so
+        // (a) it stops receiving broadcasts and (b) its later `close` can't tear
+        // down this new connection. We clear its socket→player entry first, so the
+        // terminate-triggered `onClose` sees no player and is a no-op — the player
+        // is moving sockets, not leaving, so the session keeps its presence/state.
+        const stale = this.playerToSocket.get(msg.playerId);
+        if (stale !== undefined && stale !== socket) {
+          this.socketToPlayer.delete(stale);
+          stale.terminate();
+        }
         this.socketToPlayer.set(socket, msg.playerId);
         this.playerToSocket.set(msg.playerId, socket);
         this.apply(this.logic.handleJoin(msg.playerId, msg.position));
@@ -105,6 +123,15 @@ export class WebSocketRoomServer {
           return;
         }
         this.apply(this.logic.handleReady(playerId, msg.scene));
+        return;
+      }
+      case "cannotPrepare": {
+        const playerId = this.socketToPlayer.get(socket);
+        if (playerId === undefined) {
+          this.dispatch(socket, { type: "error", message: "join before cannotPrepare" });
+          return;
+        }
+        this.apply(this.logic.handleCannotPrepare(playerId, msg.scene));
         return;
       }
       case "requestSwitch": {
@@ -132,6 +159,11 @@ export class WebSocketRoomServer {
     const playerId = this.socketToPlayer.get(socket);
     if (playerId === undefined) return;
     this.socketToPlayer.delete(socket);
+    // Only tear the player out of the session if THIS socket is still their
+    // current one. If a newer socket already replaced it (reconnect), this is a
+    // stale close — drop just this socket's bookkeeping and leave the live
+    // connection and the player's session presence intact.
+    if (this.playerToSocket.get(playerId) !== socket) return;
     this.playerToSocket.delete(playerId);
     this.apply(this.logic.handleLeave(playerId));
   }
@@ -145,7 +177,13 @@ export class WebSocketRoomServer {
           break;
         }
         case "broadcast":
-          for (const socket of this.wss.clients) this.dispatch(socket, directive.message);
+          // Deliver only to sockets that have joined as players — the logic
+          // layer's room membership — not every open socket. A connection that
+          // hasn't sent `join` (or a stale one being torn down) is not a room
+          // member and must not see prepare/commit/worldSet/spawn traffic. (Under
+          // one room this is mostly cosmetic, but it stops cross-room leakage the
+          // moment Phase 2 multi-room routing lands.)
+          for (const socket of this.playerToSocket.values()) this.dispatch(socket, directive.message);
           break;
         case "armTimeout":
           this.arm(directive.deadline);

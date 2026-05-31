@@ -118,14 +118,39 @@ export class ScriptSandbox {
     this.entities = options.entities ?? {};
   }
 
-  /** Read a key of the replicated world snapshot (`world.get`). Not charged against the quota. */
+  /**
+   * Read a key of the replicated world snapshot (`world.get`). Not charged
+   * against the quota. An untrusted script controls `key`, and the snapshot is a
+   * plain object whose prototype chain includes `Object.prototype`, so a bare
+   * `this.world[key]` would leak inherited members — `world.get("toString")`
+   * would hand the script a live host function instead of `undefined`. Guard the
+   * read to own keys only (mirrors `setWorld`'s own-key no-op check) so an absent
+   * key always reads back `undefined`.
+   */
   worldGet(key: string): WorldValue | undefined {
-    return this.world[key];
+    return Object.prototype.hasOwnProperty.call(this.world, key) ? this.world[key] : undefined;
   }
 
-  /** Look up an entity of the current scene by id (`getEntity`). Not charged against the quota. */
+  /**
+   * Look up an entity of the current scene by id (`getEntity`). Not charged
+   * against the quota. Returns a **deep clone**, not the live snapshot object:
+   * the injected `entities` map is the host's read-only world view, and an
+   * `Entity` is a nested value (transform / triggers), so handing out the
+   * reference would let a script reach in and mutate the host's snapshot through
+   * the returned object — silently corrupting later `getEntity`/`world.get` reads
+   * within the same eval. Cloning keeps the read surface genuinely read-only.
+   * (The real QuickJS adapter marshals across the WASM boundary by copy anyway,
+   * so this mirrors the engine's actual semantics.)
+   *
+   * Guarded to own keys: the script controls `id`, and a bare `this.entities[id]`
+   * would walk the prototype chain — `getEntity("valueOf")` would resolve an
+   * inherited *function*, which then throws `DataCloneError` in `structuredClone`
+   * (an untrusted-input host crash). An absent id must read back `undefined`.
+   */
   getEntity(id: string): Entity | undefined {
-    return this.entities[id];
+    if (!Object.prototype.hasOwnProperty.call(this.entities, id)) return undefined;
+    const entity = this.entities[id];
+    return entity === undefined ? undefined : structuredClone(entity);
   }
 
   /**

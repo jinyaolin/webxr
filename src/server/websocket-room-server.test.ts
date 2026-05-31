@@ -206,6 +206,55 @@ describe("WebSocketRoomServer", () => {
     });
   });
 
+  it("keeps a reconnected player when their stale socket later closes", async () => {
+    const port = await start();
+    const first = await TestClient.connect(port);
+    first.send({ type: "join", playerId: "p1" });
+    await first.next(); // welcome
+
+    // The same playerId reconnects on a fresh socket (a network blip). The server
+    // adopts the new socket and evicts the old, re-syncing p1 with another welcome.
+    const second = await TestClient.connect(port);
+    second.send({ type: "join", playerId: "p1" });
+    expect(await second.next()).toMatchObject({ type: "welcome", snapshot: { currentScene: "lobby" } });
+
+    // The stale socket's FIN finally lands. Under the old bug this ran handleLeave
+    // and deleted p1 (plus the new socket's mapping); it must now be a no-op.
+    first.close();
+    // Round-trip on the live (reconnected) socket so the server has surely processed
+    // the stale close before we inspect presence.
+    second.send({ type: "intent", primitive: { op: "worldSet", key: "k", value: 1 } });
+    expect(await second.next()).toMatchObject({ type: "worldSet", key: "k", value: 1 });
+
+    // p1 is still present exactly once — the stale close did not evict them.
+    const late = await TestClient.connect(port);
+    late.send({ type: "join", playerId: "late" });
+    const welcome = await late.next();
+    const ids = welcome.snapshot.players.map((p: { id: string }) => p.id).sort();
+    expect(ids).toEqual(["late", "p1"]);
+  });
+
+  it("broadcasts only to joined players, not to every open socket", async () => {
+    const port = await start();
+    const joined = await TestClient.connect(port);
+    const lurker = await TestClient.connect(port); // connected but never joins
+
+    joined.send({ type: "join", playerId: "p1" });
+    await joined.next(); // welcome
+
+    // The joined player's intent broadcasts a worldSet. It must reach the joined
+    // player and NOT the lurker (who is not a room member).
+    joined.send({ type: "intent", primitive: { op: "worldSet", key: "score", value: 7 } });
+    expect(await joined.next()).toMatchObject({ type: "worldSet", key: "score", value: 7 });
+
+    // After the broadcast has surely been sent, provoke a direct reply on the
+    // lurker's socket. Sockets deliver in FIFO order, so if the worldSet had been
+    // broadcast to the lurker it would arrive BEFORE this error; the first message
+    // the lurker sees being the error proves it never got the broadcast.
+    lurker.send({ type: "ready", scene: "room-2" });
+    expect(await lurker.next()).toMatchObject({ type: "error", message: "join before ready" });
+  });
+
   it("rejects an intent from a client that has not joined", async () => {
     const port = await start();
     const client = await TestClient.connect(port);

@@ -158,6 +158,46 @@ describe("ScriptSandbox read surface — world.get / getEntity over the snapshot
     sandbox.worldGet("score");
     expect(sandbox.call(worldSet).ok).toBe(true); // the one budgeted call still fits
   });
+
+  it("returns a deep clone from getEntity, so a script can't mutate the snapshot", () => {
+    const door = entity("door", { visible: false, transform: { position: [1, 2, 3] } });
+    const sandbox = new ScriptSandbox({ limits: limits(8), entities: { door } });
+
+    const got = sandbox.getEntity("door");
+    expect(got).toEqual(door);
+    expect(got).not.toBe(door); // a fresh object, not the live snapshot reference
+
+    // Mutating what the script got back must not reach into the host's snapshot.
+    got!.visible = true;
+    got!.transform.position[0] = 999;
+    expect(sandbox.getEntity("door")?.visible).toBe(false);
+    expect(sandbox.getEntity("door")?.transform.position).toEqual([1, 2, 3]);
+  });
+
+  it("returns an independent clone on each getEntity call (nested objects too)", () => {
+    const door = entity("door");
+    const sandbox = new ScriptSandbox({ limits: limits(8), entities: { door } });
+    expect(sandbox.getEntity("door")?.transform).not.toBe(sandbox.getEntity("door")?.transform);
+  });
+
+  it("never leaks Object.prototype members through the read face (script controls the key)", () => {
+    const sandbox = new ScriptSandbox({
+      limits: limits(8),
+      world: { score: 1 },
+      entities: { door: entity("door") },
+    });
+    // A bare `this.world[key]` would walk the prototype chain and hand back a live
+    // host function for inherited names; an absent key must always read `undefined`.
+    expect(sandbox.worldGet("toString")).toBeUndefined();
+    expect(sandbox.worldGet("constructor")).toBeUndefined();
+    expect(sandbox.worldGet("__proto__")).toBeUndefined();
+    // `getEntity` is worse unguarded: an inherited function reaches `structuredClone`,
+    // which throws DataCloneError. The guard turns these into a clean `undefined`.
+    expect(() => sandbox.getEntity("valueOf")).not.toThrow();
+    expect(sandbox.getEntity("valueOf")).toBeUndefined();
+    expect(sandbox.getEntity("hasOwnProperty")).toBeUndefined();
+    expect(sandbox.getEntity("__proto__")).toBeUndefined();
+  });
 });
 
 describe("ScriptSandbox.reset — reuse across evaluations", () => {

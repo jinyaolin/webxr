@@ -5,7 +5,7 @@ import {
   Vector3,
   HemisphericLight,
 } from "@babylonjs/core";
-import type { WebXRDefaultExperience, WebXRDefaultExperienceOptions } from "@babylonjs/core";
+import type { WebXRDefaultExperience, WebXRDefaultExperienceOptions, Node } from "@babylonjs/core";
 import { BabylonSceneRuntime } from "../src/runtime/babylon-scene-runtime.js";
 import type { EntityMeshFactory } from "../src/runtime/babylon-scene-runtime.js";
 
@@ -50,15 +50,24 @@ export class SceneView {
   /**
    * The entity id the head-gaze currently rests on, or `undefined` for empty
    * space. We cast the active camera's forward ray (works for both the desktop
-   * `ArcRotateCamera` and the in-VR `WebXRCamera` head pose) and return the
-   * picked mesh's name — which is the entity id, since `loadScene` names every
-   * mesh after its entity. Stateless: the dwell accounting lives in `GazeTracker`.
+   * `ArcRotateCamera` and the in-VR `WebXRCamera` head pose) and resolve the hit
+   * to an entity id via the mesh's `metadata.entityId` tag (walking up parents,
+   * since a glb load can nest the pickable geometry under a tagged root). We
+   * deliberately do NOT trust `pickedMesh.name`: the scene also holds non-entity
+   * meshes — VR controller models, the default XR experience's helpers — whose
+   * names would otherwise feed a fake id into the GazeTracker and fire phantom
+   * dwell triggers. Only meshes the runtime stamped count as gaze targets.
+   * Stateless: the dwell accounting lives in `GazeTracker`.
    */
   gazeTarget(): string | undefined {
     const camera = this.scene.activeCamera;
     if (camera === null) return undefined;
     const pick = this.scene.pickWithRay(camera.getForwardRay());
-    return pick?.pickedMesh?.name ?? undefined;
+    for (let node: Node | null = pick?.pickedMesh ?? null; node !== null; node = node.parent) {
+      const entityId = (node.metadata as { entityId?: unknown } | null)?.entityId;
+      if (typeof entityId === "string") return entityId;
+    }
+    return undefined;
   }
 
   /** Whether an immersive-vr session can be entered (true under IWER / on Quest). */

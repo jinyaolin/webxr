@@ -223,6 +223,54 @@ describe("planPrefetch", () => {
     expect(plan).toEqual({ prefetch: [], unknownScenes: [], missing: [] });
   });
 
+  it("prefetches a Layer 2-only reachable scene supplied via `reachable`", () => {
+    // A dead-end scene (no Layer 1 loadScene trigger) that a sandbox script can
+    // still jump to via loadScene("room-2"). Static analysis sees nothing; the
+    // caller feeds the known target through `reachable`, so it's prefetched.
+    const sandboxRoom: Scene = {
+      version: 1,
+      sceneId: "sandbox-room",
+      entities: [{ id: "floor", model: "floor.glb", transform: { position: [0, 0, 0] } }],
+    };
+    const cold = planPrefetch({ current: sandboxRoom, catalog, manifest });
+    expect(cold.prefetch).toEqual([]);
+
+    const warm = planPrefetch({
+      current: sandboxRoom,
+      catalog,
+      manifest,
+      reachable: ["room-2"],
+    });
+    // room-2 needs floor/relic/door; floor is on screen, so relic + door are new.
+    expect(warm.prefetch.map((a) => a.model)).toEqual(["relic.glb", "door.glb"]);
+    expect(warm.unknownScenes).toEqual([]);
+  });
+
+  it("unions and dedups `reachable` with the Layer 1 trigger targets", () => {
+    // room-1 already reaches room-2 via a trigger; supplying room-2 again plus a
+    // duplicate must not re-plan it, and order stays trigger-first.
+    const plan = planPrefetch({
+      current: roomOne,
+      catalog,
+      manifest,
+      reachable: ["room-2", "room-2"],
+    });
+    expect(plan.prefetch.map((a) => a.model)).toEqual(["relic.glb"]);
+    expect(plan.unknownScenes).toEqual([]);
+  });
+
+  it("reports a `reachable` scene id the catalog doesn't have", () => {
+    const plan = planPrefetch({
+      current: roomOne,
+      catalog,
+      manifest,
+      reachable: ["ghost-room"],
+    });
+    // room-2 (trigger) resolves to relic; ghost-room is unknown.
+    expect(plan.prefetch.map((a) => a.model)).toEqual(["relic.glb"]);
+    expect(plan.unknownScenes).toEqual(["ghost-room"]);
+  });
+
   it("dedups a scene id reachable via two separate triggers", () => {
     const twoDoors: Scene = {
       version: 1,

@@ -8,8 +8,21 @@ import { z } from "zod";
  * FR-S2 (server validates scene scripts before applying to authoritative state).
  */
 
+/**
+ * A finite number gate. `z.number()` rejects NaN but ACCEPTS ±Infinity, which
+ * must never reach the engine (NaN/Infinity transforms corrupt the scene graph)
+ * nor authoritative state. `.finite()` rejects both NaN and ±Infinity, so every
+ * unbounded numeric field flows through this — the "未驗證內容不得上線" guarantee
+ * extended to numeric edge cases.
+ */
+export const FiniteNumberSchema = z.number().finite();
+
 /** A 3-component vector, used for position / rotation (Euler radians) / scale. */
-export const Vec3Schema = z.tuple([z.number(), z.number(), z.number()]);
+export const Vec3Schema = z.tuple([
+  FiniteNumberSchema,
+  FiniteNumberSchema,
+  FiniteNumberSchema,
+]);
 
 export const TransformSchema = z.object({
   position: Vec3Schema,
@@ -56,7 +69,7 @@ export const ActionSchema = z.discriminatedUnion("type", [
 export const TriggerSchema = z.object({
   on: TriggerEventSchema,
   /** Seconds the event must hold before firing (e.g. gaze dwell). */
-  duration: z.number().nonnegative().optional(),
+  duration: FiniteNumberSchema.nonnegative().optional(),
   actions: z.array(ActionSchema).min(1),
 });
 
@@ -76,7 +89,7 @@ export const EntitySchema = z.object({
 /** Optional per-scene asset budget (FR-AS*) — soft limits the editor can enforce. */
 export const AssetBudgetSchema = z.object({
   maxTriangles: z.number().int().positive().optional(),
-  maxTextureMB: z.number().positive().optional(),
+  maxTextureMB: FiniteNumberSchema.positive().optional(),
 });
 
 export const SceneSchema = z.object({
@@ -96,10 +109,13 @@ export type Entity = z.infer<typeof EntitySchema>;
 export type AssetBudget = z.infer<typeof AssetBudgetSchema>;
 export type Scene = z.infer<typeof SceneSchema>;
 
-/** The action types Layer 1 permits, derived from the schema (not hand-listed). */
-export const ALLOWED_ACTION_TYPES: readonly ActionType[] = [
-  "playAnim",
-  "loadScene",
-  "playSound",
-  "setVisible",
-];
+/**
+ * The action types Layer 1 permits — **derived from `ActionSchema`**, not
+ * hand-listed. The discriminated union *is* the whitelist; reading each member's
+ * `type` literal back out means a new action can never be added to the union yet
+ * be silently absent here (or vice-versa), so this list cannot drift from the
+ * schema it claims to mirror.
+ */
+export const ALLOWED_ACTION_TYPES: readonly ActionType[] = ActionSchema.options.map(
+  (member) => member.shape.type.value,
+);

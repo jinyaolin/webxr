@@ -94,12 +94,17 @@ describe("WebSocketRoomClient ↔ WebSocketRoomServer (end to end)", () => {
     expect(hostB.getEntity("door")).toBeUndefined();
   });
 
-  it("aborts the switch when a client lacks the target scene's assets", async () => {
-    const url = await startServer(40);
+  it("aborts the switch EARLY when a client lacks the target scene's assets", async () => {
+    // Long deadline on purpose: the abort must come from B's `cannotPrepare`
+    // report, NOT from the timeout firing — proving the room doesn't sit blocked
+    // for the whole window when a player can't load the scene (the "<1s switch"
+    // goal). If this relied on the timeout, a 10s deadline would blow the test's
+    // 2s waitFor budget.
+    const url = await startServer(10_000);
     const hostA = new FakeSceneRuntime();
     const hostB = new FakeSceneRuntime();
     const a = connect(url, "A", hostA);
-    // B only has room-1 — it can't build room-2, so it must never get ready.
+    // B only has room-1 — it can't build room-2, so it reports cannotPrepare.
     const b = connect(url, "B", hostB, { "room-1": roomOne });
     await a.ready;
     await b.ready;
@@ -107,9 +112,9 @@ describe("WebSocketRoomClient ↔ WebSocketRoomServer (end to end)", () => {
 
     a.interact({ type: "select", entityId: "door" });
 
-    // B records the asset it lacks; the handshake then times out and aborts.
+    // B records the asset it lacks and reports cannotPrepare; the room aborts now.
     await waitFor(() => b.missingScenes.includes("room-2"));
-    await waitFor(() => server.currentScene === "room-1", 500);
+    await waitFor(() => server.currentScene === "room-1");
     // Safety property: NO client switched — the group stays together on room-1.
     expect(a.currentSceneId).toBe("room-1");
     expect(b.currentSceneId).toBe("room-1");

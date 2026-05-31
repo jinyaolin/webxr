@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TransformSchema, type Transform } from "../scene-schema/scene-schema.js";
-import type { Command } from "../interpreter/interpret.js";
+import { DEFAULT_LOOP, DEFAULT_VOLUME, type Command } from "../interpreter/interpret.js";
 import type { WorldValue } from "../room-snapshot/room-session.js";
 
 /**
@@ -50,9 +50,12 @@ import type { WorldValue } from "../room-snapshot/room-session.js";
  * (score, progress, ownership, flags) composes from, and they keep the audit /
  * diff / serialization surface minimal. Arrays/objects are deliberately out of
  * the minimal core. The inferred shape is room-snapshot's {@link WorldValue} —
- * the same value the session's world map holds — so the two never drift.
+ * the same value the session's world map holds — so the two never drift. The
+ * number arm is `.finite()`: `z.number()` accepts ±Infinity, which must not reach
+ * authoritative world state (it poisons every downstream score/progress reduce
+ * and serializes as `null` in JSON), so worldSet values are gated to finite.
  */
-export const WorldValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+export const WorldValueSchema = z.union([z.string(), z.number().finite(), z.boolean()]);
 
 /**
  * The whitelisted Layer 2 primitive vocabulary — a closed discriminated union on
@@ -138,13 +141,11 @@ export type AuthoritativeIntent =
  */
 export type PrimitiveEffect = Command | AuthoritativeIntent;
 
-const DEFAULT_LOOP = false;
-const DEFAULT_VOLUME = 1;
-
 /**
  * Map a (validated) primitive to its effect, applying the same presentational
  * defaults as the Layer 1 interpreter (`loop` → false, `volume` → 1) so a Layer 2
- * `playAnim` and a Layer 1 `playAnim` are byte-identical commands.
+ * `playAnim` and a Layer 1 `playAnim` are byte-identical commands. The defaults
+ * are imported from the interpreter (not re-declared) so the two can never drift.
  */
 export function classifyPrimitive(primitive: ScriptPrimitive): PrimitiveEffect {
   switch (primitive.op) {
@@ -202,6 +203,31 @@ export type ParsePrimitiveResult =
  * Validate one untrusted primitive call against the whitelist (the boundary the
  * server enforces on intents per FR-S10, and the client enforces before running a
  * presentational command). Returns a typed Result — never throws.
+ *
+ * **Structural-only by design — target existence is enforced downstream.** Unlike
+ * the Layer 1 validator (`validateSceneScript`, which checks an action's target id
+ * refers to an entity *declared in the same scene*), this gate does NOT check
+ * whether a primitive's `target` / `id` names an entity that exists. The asymmetry
+ * is deliberate, not an omission:
+ *   • A sandbox script runs against a **live, evolving world** — it may `spawn` an
+ *     entity then `setVisible` it in the same batch, or target an entity another
+ *     player spawned a moment ago. There is no single static scene to bind a name
+ *     against at parse time; the authoritative entity set only exists at *dispatch*
+ *     time — on the server (authoritative ops) and on each client's host
+ *     (presentational ops).
+ *   • So existence is enforced exactly where the truth lives, the same seam
+ *     philosophy as the rest of the codebase:
+ *       – presentational commands (`playAnim` / `setVisible` / `playSound`) **no-op**
+ *         on a missing target in the runtime: `FakeSceneRuntime` and
+ *         `BabylonSceneRuntime` both early-return when the mesh/entity is absent
+ *         (pinned by `runSceneHostContract`'s "ignores commands targeting an entity
+ *         that was never built"), so a stale sandbox can't crash a client.
+ *       – authoritative intents (`worldSet` / `spawn` / `despawn` / `loadScene`) are
+ *         arbitrated by the server, the only place that can reconcile a name against
+ *         the real session state before broadcasting.
+ *   This module owns the *whitelist* (capability ceiling) and the *routing*; binding
+ *   a name to a thing is the downstream layers' job — doing it here would be both
+ *   impossible (no live world to consult) and a false sense of safety.
  */
 export function parsePrimitive(input: unknown): ParsePrimitiveResult {
   const parsed = ScriptPrimitiveSchema.safeParse(input);

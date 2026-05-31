@@ -26,8 +26,17 @@ import type { ResolvedAsset } from "./asset-pipeline.js";
  * by a real-glb browser smoke rather than a unit test.
  */
 
+/** The slice of `RequestInit` this seam forwards — just the SRI hash for now. */
+export interface FetchInit {
+  /** Subresource-integrity hash the browser verifies the bytes against. */
+  integrity?: string;
+}
+
 /** The slice of the Fetch API this seam needs — keeps the source mockable. */
-export type FetchLike = (url: string) => Promise<{
+export type FetchLike = (
+  url: string,
+  init?: FetchInit,
+) => Promise<{
   readonly ok: boolean;
   readonly status: number;
   arrayBuffer(): Promise<ArrayBuffer>;
@@ -43,11 +52,20 @@ export interface AssetSource {
   fetch(asset: ResolvedAsset): Promise<ArrayBuffer>;
 }
 
-/** A production {@link AssetSource} backed by the Fetch API. */
+/**
+ * A production {@link AssetSource} backed by the Fetch API. When a resolved asset
+ * carries an `integrity` hash it is forwarded as the request's `integrity`, so
+ * the browser verifies the bytes against the SRI digest and rejects a tampered or
+ * corrupt download — making the content-addressed `integrity` field load-bearing
+ * rather than decorative. Assets without a hash fetch unconstrained.
+ */
 export function createFetchAssetSource(fetchFn: FetchLike = globalThis.fetch): AssetSource {
   return {
     async fetch(asset: ResolvedAsset): Promise<ArrayBuffer> {
-      const res = await fetchFn(asset.url);
+      const res = await fetchFn(
+        asset.url,
+        asset.integrity !== undefined ? { integrity: asset.integrity } : undefined,
+      );
       if (!res.ok) {
         throw new Error(`asset fetch failed: ${asset.url} (HTTP ${res.status})`);
       }
@@ -64,22 +82,51 @@ export interface PrefetchOutcome {
   failed: { model: string; error: unknown }[];
 }
 
+/** Tuning for an {@link AssetLoader}. Omit for the default unbounded cache. */
+export interface AssetLoaderOptions {
+  /**
+   * Soft cap on total cached bytes — `ArrayBuffer.byteLength`, the real in-memory
+   * cost, *not* the optional compressed `bytes` download hint a `ResolvedAsset`
+   * carries. Once a freshly loaded asset pushes the total past this, the
+   * least-recently-used models are evicted until it fits again. Unbounded
+   * (keep-everything) when omitted. A single asset larger than the whole budget is
+   * kept anyway (the caller asked for it) — the cap is a target, never a refusal
+   * to serve a requested load.
+   */
+  maxBytes?: number;
+}
+
 /**
  * Loads and caches model bytes through an {@link AssetSource}, deduping so each
  * model is fetched at most once even under concurrent demand. Consumes the
  * `asset-pipeline` planner's output: `loader.prefetch(plan.prefetch)` warms the
  * next scene, `loader.load(asset)` fetches on demand at switch time.
  *
- * Phase 0 keeps everything it loads (no eviction); an LRU / byte-budget policy is
- * a later concern once scenes outgrow memory.
+ * **Bounded by an optional byte budget with LRU eviction** (see {@link
+ * AssetLoaderOptions.maxBytes}). The cache holds real `ArrayBuffer`s, so on a
+ * memory-constrained HMD (Quest 3) an unbounded keep-everything cache would grow
+ * without limit across many scene switches. With a budget set, each fresh load
+ * accounts its `byteLength` and evicts least-recently-used models until the total
+ * fits — recency is the cache `Map`'s order, where a hit in {@link load} bumps the
+ * model to most-recently-used, so the on-screen scene (re-touched as it builds /
+ * re-skins) stays warm while stale earlier scenes are dropped first. The model
+ * just stored is never the eviction victim, even if it alone exceeds the budget.
+ * Omit the budget to keep the original unbounded behaviour (the existing tests
+ * pass unchanged).
  */
 export class AssetLoader {
   private readonly source: AssetSource;
+  /** model → bytes, ordered least- to most-recently-used (front = next evicted). */
   private readonly cache = new Map<string, ArrayBuffer>();
   private readonly inFlight = new Map<string, Promise<ArrayBuffer>>();
+  /** Soft cap on cached `byteLength`; `Infinity` when no budget was set. */
+  private readonly maxBytes: number;
+  /** Running sum of cached `byteLength`, kept in step with stores and evictions. */
+  private totalBytes = 0;
 
-  constructor(source: AssetSource) {
+  constructor(source: AssetSource, options?: AssetLoaderOptions) {
     this.source = source;
+    this.maxBytes = options?.maxBytes ?? Number.POSITIVE_INFINITY;
   }
 
   /** Whether a model's bytes are already cached. */
@@ -87,9 +134,14 @@ export class AssetLoader {
     return this.cache.has(model);
   }
 
-  /** The models currently held in cache, in insertion order. */
+  /** The models currently held in cache, least-recently-used first (eviction order). */
   loadedModels(): string[] {
     return [...this.cache.keys()];
+  }
+
+  /** Total bytes currently cached (`ArrayBuffer.byteLength` summed). */
+  cachedBytes(): number {
+    return this.totalBytes;
   }
 
   /**
@@ -101,15 +153,18 @@ export class AssetLoader {
    */
   async load(asset: ResolvedAsset): Promise<ArrayBuffer> {
     const cached = this.cache.get(asset.model);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      this.touch(asset.model); // a hit is a use — bump to most-recently-used
+      return cached;
+    }
 
     const pending = this.inFlight.get(asset.model);
     if (pending !== undefined) return pending;
 
     const promise = this.source.fetch(asset).then(
       (bytes) => {
-        this.cache.set(asset.model, bytes);
         this.inFlight.delete(asset.model);
+        this.store(asset.model, bytes);
         return bytes;
       },
       (err: unknown) => {
@@ -119,6 +174,40 @@ export class AssetLoader {
     );
     this.inFlight.set(asset.model, promise);
     return promise;
+  }
+
+  /** Re-insert an already-cached model at the most-recently-used (back) end. */
+  private touch(model: string): void {
+    const bytes = this.cache.get(model);
+    if (bytes === undefined) return;
+    this.cache.delete(model);
+    this.cache.set(model, bytes);
+  }
+
+  /**
+   * Cache freshly fetched bytes as most-recently-used, update the byte tally, and
+   * evict least-recently-used models until the total fits the budget. The model
+   * just stored is never evicted — if it alone exceeds the budget it is kept
+   * anyway (a soft cap, not a refusal to serve a requested load). A no-op past the
+   * budget check when unbounded (`maxBytes === Infinity`), so the default path is
+   * unchanged.
+   */
+  private store(model: string, bytes: ArrayBuffer): void {
+    const prior = this.cache.get(model);
+    if (prior !== undefined) this.totalBytes -= prior.byteLength;
+    this.cache.delete(model); // re-insert so the entry lands at the MRU end
+    this.cache.set(model, bytes);
+    this.totalBytes += bytes.byteLength;
+
+    if (this.totalBytes <= this.maxBytes) return;
+    for (const key of this.cache.keys()) {
+      if (this.totalBytes <= this.maxBytes) break;
+      if (key === model) continue; // protect the asset we just stored
+      const evicted = this.cache.get(key);
+      if (evicted === undefined) continue;
+      this.cache.delete(key);
+      this.totalBytes -= evicted.byteLength;
+    }
   }
 
   /**

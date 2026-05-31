@@ -12,6 +12,7 @@ export * from "./assets/asset-loader.js";
 export * from "./scene-diff/scene-diff.js";
 export * from "./scene-repository/scene-repository.js";
 export * from "./scene-publishing/publish-registry.js";
+export * from "./review-diff/review-diff.js";
 export * from "./room-snapshot/room-session.js";
 // Pure room-server brain only; the `ws` transport (websocket-room-server.ts) is
 // deliberately NOT re-exported so headless/browser consumers don't pull in `ws`.
@@ -19,6 +20,10 @@ export * from "./server/room-server-logic.js";
 // Pure client brain only; the `ws` transport (websocket-room-client.ts) is kept
 // out for the same reason.
 export * from "./client/room-client-logic.js";
+// Pure multi-room routing brain (Phase 2). Routes (roomId, …) to per-room
+// `RoomServerLogic` instances and owns lobby phase + room lifecycle; the
+// multi-room transport / Colyseus adapter that consumes it is a LATER thin layer.
+export * from "./room-registry/room-registry.js";
 // `reduce` is aliased to avoid clashing with scene-sync's reducer of the same name.
 export {
   reduce as reduceReview,

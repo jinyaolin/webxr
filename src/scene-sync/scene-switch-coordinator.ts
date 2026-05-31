@@ -37,13 +37,17 @@ export type CoordinatorEvent =
   | { type: "requestSwitch"; toScene: string; players: string[]; deadline: number }
   | { type: "playerJoined"; playerId: string }
   | { type: "playerReady"; playerId: string; scene: string }
+  | { type: "playerCannotPrepare"; playerId: string; scene: string }
   | { type: "playerLeft"; playerId: string }
   | { type: "tick"; now: number };
+
+/** Why a switch aborted: the deadline passed, or a player can't load the scene. */
+export type AbortReason = "timeout" | "cannot_prepare";
 
 export type Broadcast =
   | { type: "prepareScene"; scene: string; players: string[] }
   | { type: "commitScene"; scene: string }
-  | { type: "abortSwitch"; scene: string; reason: "timeout" };
+  | { type: "abortSwitch"; scene: string; reason: AbortReason };
 
 export interface ReduceResult {
   state: RoomState;
@@ -101,15 +105,20 @@ export function reduce(state: RoomState, event: CoordinatorEvent): ReduceResult 
       // 全員就緒) and tell them to prepare the incoming scene. Otherwise the
       // switch could commit without them, stranding them on the old scene. When
       // idle there's no switch to join — the welcome snapshot's current scene is
-      // all they need — so this is a no-op. Re-issuing prepare for someone
-      // already expected (e.g. a reconnect) is harmless: a duplicate ready is
-      // ignored below.
+      // all they need — so this is a no-op.
       if (state.phase !== "preparing") return NO_CHANGE(state);
       const expected = state.expected.includes(event.playerId)
         ? state.expected
         : [...state.expected, event.playerId];
+      // Re-arm the (re)joining player: drop any stale `ready` they reported for
+      // this switch before they dropped. A reconnecting player who was ready, then
+      // disconnected and rejoined, is now rebuilding the scene from the fresh
+      // prepare — so the room must re-await their ready. Without this the room
+      // could commit while they're still loading, defeating 全員就緒. Idempotent:
+      // a player who was never ready is unaffected.
+      const ready = state.ready.filter((p) => p !== event.playerId);
       return {
-        state: { ...state, expected },
+        state: { ...state, expected, ready },
         broadcasts: [{ type: "prepareScene", scene: state.toScene, players: [event.playerId] }],
       };
     }
@@ -123,6 +132,23 @@ export function reduce(state: RoomState, event: CoordinatorEvent): ReduceResult 
       const ready = [...state.ready, event.playerId];
       if (allReady(state.expected, ready)) return commit(state.toScene);
       return { state: { ...state, ready }, broadcasts: [] };
+    }
+
+    case "playerCannotPrepare": {
+      // A player can't load the incoming scene (e.g. it isn't in their catalog /
+      // its assets are unavailable). They will NEVER report ready, so the room
+      // would otherwise sit blocked until the deadline aborts it — wasting the
+      // whole timeout window against the "<1s switch" goal. Abort the switch NOW
+      // and keep everyone on the current scene together (the same disposition as a
+      // timeout, just early). Guarded the same way as playerReady: only an
+      // expected player, only for the in-flight target scene.
+      if (state.phase !== "preparing") return NO_CHANGE(state);
+      if (event.scene !== state.toScene) return NO_CHANGE(state);
+      if (!state.expected.includes(event.playerId)) return NO_CHANGE(state);
+      return {
+        state: { phase: "idle", currentScene: state.currentScene },
+        broadcasts: [{ type: "abortSwitch", scene: state.toScene, reason: "cannot_prepare" }],
+      };
     }
 
     case "playerLeft": {

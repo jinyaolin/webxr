@@ -21,7 +21,7 @@ import type { ScriptPrimitive } from "../script-primitives/script-primitives.js"
 import {
   SceneSwitchCoordinator,
 } from "../scene-sync/scene-switch-coordinator.js";
-import type { Broadcast } from "../scene-sync/scene-switch-coordinator.js";
+import type { Broadcast, AbortReason } from "../scene-sync/scene-switch-coordinator.js";
 
 /**
  * Pure, socket-free brain of the Phase 0 room server (FR-S*, spec §3.2 /
@@ -50,6 +50,10 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
     position: Vec3Schema.optional(),
   }),
   z.object({ type: z.literal("ready"), scene: z.string().min(1) }),
+  // A player reports they CANNOT prepare the incoming scene (missing assets /
+  // not in their catalog). Lets the room abort the switch early instead of
+  // waiting out the full deadline — the inverse signal of `ready`.
+  z.object({ type: z.literal("cannotPrepare"), scene: z.string().min(1) }),
   z.object({ type: z.literal("requestSwitch"), toScene: z.string().min(1) }),
   // A Layer 2 sandbox-eval emitted an authoritative primitive; the server (not
   // the client) arbitrates it. The primitive is re-validated against the SAME
@@ -59,12 +63,31 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
 
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
 
+/**
+ * A room's lifecycle stage. `waiting` = the room is collecting players in its
+ * lobby and scene switches are refused; `active` = the host has started it and
+ * the all-ready switch handshake is live. Single-room `RoomServerLogic` has no
+ * notion of this — the phase is owned by the multi-room `RoomRegistry`
+ * (room-registry) layer above it — but it rides the wire as a `ServerMessage`,
+ * so the type lives here with the rest of the outbound contract.
+ */
+export type RoomPhase = "waiting" | "active";
+
+/**
+ * Why a requested scene switch was refused outright (no handshake started).
+ * `not_deployable` = the deploy gate rejected un-approved/invalid content;
+ * `room_not_started` = the room is still in its `waiting` lobby phase.
+ */
+export type SwitchRejectReason = "not_deployable" | "room_not_started";
+
 /** Outbound server → client messages (we emit these, so they're trusted). */
 export type ServerMessage =
   | { type: "welcome"; snapshot: RoomSnapshot }
   | { type: "prepareScene"; scene: string }
   | { type: "commitScene"; scene: string }
-  | { type: "abortSwitch"; scene: string; reason: "timeout" }
+  | { type: "abortSwitch"; scene: string; reason: AbortReason }
+  | { type: "switchRejected"; scene: string; reason: SwitchRejectReason }
+  | { type: "roomPhase"; phase: RoomPhase; host: string | null }
   | { type: "worldSet"; key: string; value: WorldValue }
   | { type: "spawn"; id: string; model: string; transform: Transform }
   | { type: "despawn"; id: string }
@@ -80,21 +103,40 @@ export type Directive =
   | { kind: "broadcast"; message: ServerMessage }
   | { kind: "armTimeout"; deadline: number };
 
+/**
+ * The deploy gate the room consults before moving everyone to a new scene
+ * (必守原則「核可後始可下發」, FR-R* / FR-S2). A `PublishRegistry` (scene-publishing)
+ * satisfies this interface structurally — inject one and the room refuses to
+ * switch to any scene whose content has not cleared review + validation. The
+ * default permits every scene, so the Phase 0 demo and tests that don't model a
+ * review pipeline are unaffected.
+ */
+export interface SceneGate {
+  /** Whether the room may switch the whole room to this scene id (approved + valid). */
+  canDeploy(sceneId: string): boolean;
+}
+
+/** Permissive default: every scene is deployable (no review gate wired in). */
+const ALLOW_ALL_GATE: SceneGate = { canDeploy: () => true };
+
 const ORIGIN: Vec3 = [0, 0, 0];
 
 export class RoomServerLogic {
   private session: RoomSession;
   private readonly coordinator: SceneSwitchCoordinator;
   private readonly switchTimeoutMs: number;
+  private readonly gate: SceneGate;
 
   constructor(
     roomId: string,
     initialScene: string,
     switchTimeoutMs: number = DEFAULT_SWITCH_TIMEOUT_MS,
+    gate: SceneGate = ALLOW_ALL_GATE,
   ) {
     this.session = initialRoomSession(roomId, initialScene);
     this.coordinator = new SceneSwitchCoordinator(initialScene);
     this.switchTimeoutMs = switchTimeoutMs;
+    this.gate = gate;
   }
 
   /** The scene the room is authoritatively on right now. */
@@ -128,6 +170,19 @@ export class RoomServerLogic {
 
   /** A player asks to move the whole room to `toScene` (authoritative intent). */
   handleRequestSwitch(toScene: string, now: number): Directive[] {
+    // Deploy gate (必守原則「核可後始可下發」): refuse to move the room onto a scene
+    // whose content hasn't cleared review + validation. The request is rejected
+    // outright — no handshake starts, the room stays on its current scene — so a
+    // player (or a Layer 2 `loadScene` intent, which funnels through here too)
+    // can never push everyone onto un-approved content.
+    if (!this.gate.canDeploy(toScene)) {
+      return [
+        {
+          kind: "broadcast",
+          message: { type: "switchRejected", scene: toScene, reason: "not_deployable" },
+        },
+      ];
+    }
     const players = Object.keys(this.session.players);
     const deadline = now + this.switchTimeoutMs;
     const broadcasts = this.coordinator.dispatch({
@@ -137,8 +192,15 @@ export class RoomServerLogic {
       deadline,
     });
     const directives = this.toDirectives(broadcasts);
-    // Only a started (not trivially-committed) handshake needs a timeout armed.
-    if (this.coordinator.state.phase === "preparing") {
+    // Arm a timeout only when THIS request actually started a handshake — i.e. it
+    // broadcast a `prepareScene`. Checking `coordinator.state.phase === "preparing"`
+    // instead would also fire for a *duplicate* request while a handshake is
+    // already in flight (the coordinator NO_CHANGEs it, but the phase is still
+    // "preparing"), arming a redundant timer with a later deadline. That timer is
+    // harmless (the coordinator's `tick` deadline guard makes timeouts idempotent,
+    // so the earliest one aborts on time and the rest no-op), but leaving it
+    // un-armed keeps exactly one timer per in-flight switch.
+    if (broadcasts.some((b) => b.type === "prepareScene")) {
       directives.push({ kind: "armTimeout", deadline });
     }
     return directives;
@@ -209,6 +271,20 @@ export class RoomServerLogic {
   handleReady(playerId: string, scene: string): Directive[] {
     return this.toDirectives(
       this.coordinator.dispatch({ type: "playerReady", playerId, scene }),
+    );
+  }
+
+  /**
+   * A player reports they CANNOT prepare `scene` (missing assets / not in their
+   * catalog) — the inverse of `handleReady`. Rather than let the room sit blocked
+   * until the deadline aborts it (wasting the whole timeout window against the
+   * "<1s switch" goal), the coordinator aborts the switch NOW and keeps everyone
+   * on the current scene together. Guarded inside the reducer: only an expected
+   * player, only for the in-flight target scene, has any effect.
+   */
+  handleCannotPrepare(playerId: string, scene: string): Directive[] {
+    return this.toDirectives(
+      this.coordinator.dispatch({ type: "playerCannotPrepare", playerId, scene }),
     );
   }
 

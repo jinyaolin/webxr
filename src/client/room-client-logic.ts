@@ -3,7 +3,7 @@ import { TransformSchema, type Scene, type Vec3 } from "../scene-schema/scene-sc
 import { interpretEvent, applyEffects } from "../interpreter/interpret.js";
 import type { RuntimeEvent, SceneRuntime, Command } from "../interpreter/interpret.js";
 import type { XrSceneHost } from "../runtime/fake-scene-runtime.js";
-import type { ClientMessage } from "../server/room-server-logic.js";
+import type { ClientMessage, RoomPhase } from "../server/room-server-logic.js";
 import { WorldValueSchema } from "../script-primitives/script-primitives.js";
 import type { AuthoritativeIntent } from "../script-primitives/script-primitives.js";
 import type { WorldValue } from "../room-snapshot/room-session.js";
@@ -51,7 +51,27 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("prepareScene"), scene: z.string().min(1) }),
   z.object({ type: z.literal("commitScene"), scene: z.string().min(1) }),
-  z.object({ type: z.literal("abortSwitch"), scene: z.string().min(1), reason: z.literal("timeout") }),
+  z.object({
+    type: z.literal("abortSwitch"),
+    scene: z.string().min(1),
+    reason: z.enum(["timeout", "cannot_prepare"]),
+  }),
+  z.object({
+    type: z.literal("switchRejected"),
+    scene: z.string().min(1),
+    // `not_deployable` = the deploy gate rejected un-approved content; `room_not_started`
+    // = a multi-room lobby is still `waiting` (the host hasn't pressed Start). Both are
+    // purely informational to the client — the room simply never committed.
+    reason: z.enum(["not_deployable", "room_not_started"]),
+  }),
+  // Multi-room lobby status (room-registry): which phase the room is in and who hosts
+  // it. Informational — the client surfaces it on the HUD; single-room servers never
+  // send it, so the union stays a superset and the single-room path is unaffected.
+  z.object({
+    type: z.literal("roomPhase"),
+    phase: z.enum(["waiting", "active"]),
+    host: z.string().min(1).nullable(),
+  }),
   z.object({ type: z.literal("worldSet"), key: z.string().min(1), value: WorldValueSchema }),
   SpawnEntitySchema.extend({ type: z.literal("spawn") }),
   z.object({ type: z.literal("despawn"), id: z.string().min(1) }),
@@ -68,6 +88,10 @@ export class RoomClientLogic {
   private world: Record<string, WorldValue> = {};
   /** Scene ids the server asked for that aren't in our catalog (observability). */
   readonly missingScenes: string[] = [];
+  /** The room's lobby phase from the latest `roomPhase` message (multi-room; HUD). */
+  private phase: RoomPhase | undefined;
+  /** The room's host playerId from the latest `roomPhase` message (`null` if hostless). */
+  private hostPlayer: string | null = null;
 
   constructor(
     private readonly playerId: string,
@@ -77,6 +101,16 @@ export class RoomClientLogic {
 
   get currentSceneId(): string | undefined {
     return this.current?.sceneId;
+  }
+
+  /** The room's lobby phase (multi-room), or undefined before the first `roomPhase`. */
+  get roomPhase(): RoomPhase | undefined {
+    return this.phase;
+  }
+
+  /** The room's host playerId (multi-room), or `null` if the room is hostless. */
+  get roomHost(): string | null {
+    return this.hostPlayer;
   }
 
   /** The client's replica of the authoritative shared world state. */
@@ -109,10 +143,14 @@ export class RoomClientLogic {
         return [];
       }
       case "prepareScene": {
-        // Only confirm ready once we actually hold the scene's assets.
+        // Only confirm ready once we actually hold the scene's assets. If we
+        // don't, report `cannotPrepare` so the room can abort the switch NOW
+        // (and keep everyone together on the current scene) instead of waiting
+        // out the full deadline — the "<1s switch" goal can't afford a stalled
+        // 10s timeout just because one player is missing an asset.
         if (this.catalog[message.scene] === undefined) {
           this.missingScenes.push(message.scene);
-          return [];
+          return [{ type: "cannotPrepare", scene: message.scene }];
         }
         return [{ type: "ready", scene: message.scene }];
       }
@@ -120,6 +158,12 @@ export class RoomClientLogic {
         // A real switch clears spawned entities (the server cleared its own), so
         // loadScene alone is enough — no replay.
         this.show(message.scene);
+        return [];
+      case "roomPhase":
+        // Multi-room lobby status — adopt it for the HUD; nothing to drive on the
+        // host (the room stays on whatever scene it's on).
+        this.phase = message.phase;
+        this.hostPlayer = message.host;
         return [];
       case "worldSet":
         this.world[message.key] = message.value;
@@ -131,7 +175,11 @@ export class RoomClientLogic {
         this.host.despawn(message.id);
         return [];
       case "abortSwitch":
+      case "switchRejected":
       case "error":
+        // Nothing to undo locally — the room simply never received a commit, so
+        // we stay on the current scene. The rejection is informational (the UI
+        // can surface "that scene isn't approved yet" to whoever requested it).
         return [];
     }
   }

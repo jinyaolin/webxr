@@ -65,9 +65,13 @@ describe("RoomClientLogic", () => {
     ]);
   });
 
-  it("withholds ready and records a prepare it lacks assets for", () => {
+  it("reports cannotPrepare (not silence) for a prepare it lacks assets for", () => {
     const { client } = make({ "room-1": roomOne }); // no room-2
-    expect(client.receive({ type: "prepareScene", scene: "room-2" })).toEqual([]);
+    // Early-abort signal: the room can drop the switch NOW instead of waiting out
+    // the full deadline (the "<1s switch" goal can't afford a stalled timeout).
+    expect(client.receive({ type: "prepareScene", scene: "room-2" })).toEqual([
+      { type: "cannotPrepare", scene: "room-2" },
+    ]);
     expect(client.missingScenes).toEqual(["room-2"]);
   });
 
@@ -80,13 +84,48 @@ describe("RoomClientLogic", () => {
     expect(host.getEntity("door")).toBeUndefined();
   });
 
-  it("does nothing on abort or error", () => {
+  it("does nothing on abort, switch-rejected, or error", () => {
     const { host, client } = make();
     client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
     expect(client.receive({ type: "abortSwitch", scene: "room-2", reason: "timeout" })).toEqual([]);
+    expect(
+      client.receive({ type: "abortSwitch", scene: "room-2", reason: "cannot_prepare" }),
+    ).toEqual([]);
+    expect(
+      client.receive({ type: "switchRejected", scene: "room-2", reason: "not_deployable" }),
+    ).toEqual([]);
     expect(client.receive({ type: "error", message: "nope" })).toEqual([]);
+    // The room stays on the scene it had — a rejected switch never committed.
     expect(client.currentSceneId).toBe("room-1");
     expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("stays put on a room_not_started switch-rejection (waiting lobby)", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    // A multi-room reason the single-room schema never carried — must parse and no-op,
+    // not be dropped as malformed. The room stays on its current scene.
+    expect(
+      client.receive({ type: "switchRejected", scene: "room-2", reason: "room_not_started" }),
+    ).toEqual([]);
+    expect(client.currentSceneId).toBe("room-1");
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("adopts the room's lobby phase and host from a roomPhase message", () => {
+    const { client } = make();
+    // Nothing seen yet → undefined phase, no host.
+    expect(client.roomPhase).toBeUndefined();
+    expect(client.roomHost).toBeNull();
+    expect(client.receive({ type: "roomPhase", phase: "waiting", host: "p1" })).toEqual([]);
+    expect(client.roomPhase).toBe("waiting");
+    expect(client.roomHost).toBe("p1");
+    // The host pressing Start moves the room to active — adopted for the HUD.
+    client.receive({ type: "roomPhase", phase: "active", host: "p1" });
+    expect(client.roomPhase).toBe("active");
+    // A hostless room (everyone left) is represented as a null host.
+    client.receive({ type: "roomPhase", phase: "waiting", host: null });
+    expect(client.roomHost).toBeNull();
   });
 
   it("routes a local scene-change interaction to the server, not the host", () => {

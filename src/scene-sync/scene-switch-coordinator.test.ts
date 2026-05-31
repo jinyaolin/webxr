@@ -118,6 +118,30 @@ describe("reduce — playerJoined", () => {
     expect(preparing(result.state).expected).toEqual(["a", "b"]);
   });
 
+  it("re-arms a reconnecting player by dropping their stale ready", () => {
+    // 'a' had already reported ready, then dropped and rejoined mid-handshake.
+    // Their old ready must be cleared so the room re-awaits a fresh ready — else
+    // it could commit while 'a' is still rebuilding the scene.
+    const result = reduce(base, { type: "playerJoined", playerId: "a" });
+    const state = preparing(result.state);
+    expect(state.expected).toEqual(["a", "b"]);
+    expect(state.ready).toEqual([]); // 'a' re-armed
+    expect(result.broadcasts).toEqual([
+      { type: "prepareScene", scene: "room-2", players: ["a"] },
+    ]);
+  });
+
+  it("does not let a re-armed reconnecter's stale ready commit the switch early", () => {
+    // expected a,b; both already ready would commit — but 'b' reconnects, which
+    // clears its ready. The room must NOT commit until 'b' reports ready again.
+    const bothReady: PreparingState = { ...base, ready: ["a", "b"] };
+    const rejoined = reduce(bothReady, { type: "playerJoined", playerId: "b" });
+    expect(rejoined.state.phase).toBe("preparing");
+    expect(preparing(rejoined.state).ready).toEqual(["a"]);
+    const bReady = reduce(rejoined.state, { type: "playerReady", playerId: "b", scene: "room-2" });
+    expect(bReady.broadcasts).toEqual([{ type: "commitScene", scene: "room-2" }]);
+  });
+
   it("makes the room wait for the new joiner before committing", () => {
     // a, b would have committed on b's ready — but c joined mid-flight.
     const joined = reduce(base, { type: "playerJoined", playerId: "c" });
@@ -179,6 +203,44 @@ describe("reduce — playerReady", () => {
     const idle = initialRoomState("room-1");
     const result = reduce(idle, { type: "playerReady", playerId: "a", scene: "room-2" });
     expect(result.state).toBe(idle);
+  });
+});
+
+describe("reduce — playerCannotPrepare", () => {
+  const base: PreparingState = {
+    phase: "preparing",
+    currentScene: "room-1",
+    toScene: "room-2",
+    expected: ["a", "b"],
+    ready: ["a"],
+    deadline: 1000,
+  };
+
+  it("aborts the switch early and stays on the current scene", () => {
+    const result = reduce(base, { type: "playerCannotPrepare", playerId: "b", scene: "room-2" });
+    expect(result.broadcasts).toEqual([
+      { type: "abortSwitch", scene: "room-2", reason: "cannot_prepare" },
+    ]);
+    expect(result.state).toEqual({ phase: "idle", currentScene: "room-1" });
+  });
+
+  it("ignores a report for a different scene", () => {
+    const result = reduce(base, { type: "playerCannotPrepare", playerId: "b", scene: "room-9" });
+    expect(result.state).toBe(base);
+    expect(result.broadcasts).toEqual([]);
+  });
+
+  it("ignores a report from a player not part of the switch", () => {
+    const result = reduce(base, { type: "playerCannotPrepare", playerId: "z", scene: "room-2" });
+    expect(result.state).toBe(base);
+    expect(result.broadcasts).toEqual([]);
+  });
+
+  it("ignores a report when no switch is in progress", () => {
+    const idle = initialRoomState("room-1");
+    const result = reduce(idle, { type: "playerCannotPrepare", playerId: "a", scene: "room-2" });
+    expect(result.state).toBe(idle);
+    expect(result.broadcasts).toEqual([]);
   });
 });
 

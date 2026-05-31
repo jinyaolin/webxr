@@ -17,12 +17,26 @@ import type { Scene } from "../src/scene-schema/scene-schema.js";
  * end-to-end test proves, now with pixels and an immersive session.
  *
  * IWER (Meta's WebXR emulation runtime) injects a Quest 3 so desktop Chromium
- * reports `immersive-vr` as supported; on a real headset this block is a no-op
- * because `navigator.xr` already speaks to the device.
+ * reports `immersive-vr` as supported. CRUCIALLY it is injected ONLY when the
+ * browser has no native WebXR — see below.
  */
 
-// --- WebXR emulation (dev only; harmless on a real device) -------------------
-new XRDevice(metaQuest3).installRuntime();
+// --- WebXR emulation (desktop dev only) --------------------------------------
+//
+// IWER's `installRuntime()` UNCONDITIONALLY overwrites `navigator.xr` via
+// Object.defineProperty — it does NOT check for a native runtime. So on a real
+// Quest, injecting it would REPLACE the headset's genuine WebXR runtime with the
+// emulator, and "Enter VR" would drop you into a fake simulated session — useless
+// for real-device pixel / 72 FPS verification. Inject the emulator only when
+// there's no native WebXR (desktop Chromium); a real headset's browser already
+// exposes `navigator.xr`, so we leave it untouched and enter the real session.
+// Escape hatches for A/B testing: `?emulate=1` forces the emulator on even on a
+// headset, `?emulate=0` forces it off even on desktop.
+const emulateParam = new URLSearchParams(location.search).get("emulate");
+const shouldEmulate = emulateParam === "1" || (emulateParam !== "0" && !navigator.xr);
+if (shouldEmulate) {
+  new XRDevice(metaQuest3).installRuntime();
+}
 
 // --- Scene catalog: ids → Layer 1 content (Phase 0 stand-in for asset delivery)
 //
@@ -98,11 +112,18 @@ const $ = (id: string): HTMLElement => {
 const canvas = $("xr") as HTMLCanvasElement;
 const statusEl = $("status");
 const sceneEl = $("scene");
+const fpsEl = $("fps");
 const gazeEl = $("gaze");
 const playerEl = $("player");
 const missingEl = $("missing");
+const roomEl = $("room");
+const phaseEl = $("phase");
+const hostEl = $("host");
 const selectBtn = $("select") as HTMLButtonElement;
+const startBtn = $("start") as HTMLButtonElement;
 const vrBtn = $("vr") as HTMLButtonElement;
+const roomInput = $("room-input") as HTMLInputElement;
+const joinBtn = $("join") as HTMLButtonElement;
 
 // --- Asset delivery: manifest → loader → glb factory -------------------------
 //
@@ -121,27 +142,100 @@ const manifest: AssetManifest = {
   "relic.glb": { url: "/models/relic.glb" },
   "rune.glb": { url: "/models/rune.glb" },
 };
-const loader = new AssetLoader(createFetchAssetSource());
+// Cap the byte cache so it can't grow without bound across many scene switches —
+// the loader holds the downloaded glb ArrayBuffers (kept past parse so a re-skin
+// can re-clone), and Quest 3 RAM is finite (real device measured ~3550MB free).
+// 256MB is a conservative ceiling: it comfortably holds the current scene plus a
+// few prefetched ones' compressed glb while leaving ample headroom, and the loader
+// evicts the least-recently-used (stale earlier scenes) first, keeping the on-screen
+// world warm. The placeholder demo glbs are tiny so this never actually trips here,
+// but the ceiling is in place for real assets. Omit `maxBytes` to go unbounded.
+const ASSET_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+const loader = new AssetLoader(createFetchAssetSource(), { maxBytes: ASSET_CACHE_MAX_BYTES });
 const glb = new GlbMeshFactory(loader);
 
 // --- Wire engine + room client ----------------------------------------------
 const view = new SceneView(canvas, glb.factory());
-const wsUrl = `ws://${location.hostname}:8787`;
+// WS URL follows the PAGE's protocol, so an HTTPS deploy speaks `wss://` — a
+// plain `ws://` from an HTTPS page is blocked as mixed-content (the very reason
+// adb-reverse/localhost was needed for on-device VR; HTTPS removes that need).
+//   - `?ws=wss://host/path` overrides explicitly (tunnels / custom deploys).
+//   - On HTTPS we assume a reverse proxy puts the room server SAME-ORIGIN under
+//     `/ws` (no cross-port, no second cert, no mixed-content).
+//   - Plain-HTTP dev keeps the standalone dev WS port 8787 (Vite serves the page
+//     on :5191, the room server runs separately on :8787).
+function resolveWsUrl(): string {
+  const override = new URLSearchParams(location.search).get("ws");
+  if (override !== null && override !== "") return override;
+  if (location.protocol === "https:") return `wss://${location.host}/ws`;
+  return `ws://${location.hostname}:8787`;
+}
+const wsUrl = resolveWsUrl();
+// The room to JOIN is chosen via `?room=` — open multiple tabs with the same value
+// and they land in the same room (that's how you test multiplayer / multi-room
+// locally). roomId is the room's IDENTITY, a DIFFERENT namespace from the scene ids
+// ("room-1"/"room-2") the room switches between, so it defaults to "room-a" to avoid
+// conflating the two. "Join room" just rewrites `?room=` and reloads — reconnecting
+// rather than hot-swapping the socket keeps this Preview/MCP-smoke seam simple.
+const roomId = new URLSearchParams(location.search).get("room")?.trim() || "room-a";
 const playerId = "p-" + Math.random().toString(36).slice(2, 7);
 playerEl.textContent = playerId;
+roomInput.value = roomId;
 
-const client = new BrowserRoomClient(wsUrl, playerId, view.runtime, catalog);
+const client = new BrowserRoomClient(wsUrl, roomId, playerId, view.runtime, catalog);
 
 function render(): void {
   sceneEl.textContent = client.currentSceneId ?? "—";
   missingEl.textContent = client.missingScenes.length === 0 ? "none" : client.missingScenes.join(", ");
+  roomEl.textContent = roomId;
+  // Lobby phase + host drive the buttons: only the host may Start, and only while
+  // the room is `waiting`; door selection (an authoritative switch) is refused until
+  // the room is `active`, so disable it in the lobby rather than let the server
+  // bounce it back as `switchRejected { reason: "room_not_started" }`.
+  const phase = client.roomPhase;
+  phaseEl.textContent = phase ?? "—";
+  const host = client.roomHost;
+  const amHost = host !== null && host === playerId;
+  hostEl.textContent = host === null ? "—" : amHost ? `${host} (you)` : host;
+  startBtn.disabled = !(phase === "waiting" && amHost);
+  selectBtn.disabled = phase !== "active";
 }
 
-// Fetch + parse the committed scene's glb models, then re-apply the scene so its
-// placeholder boxes upgrade to real glb clones; speculatively warm the next
-// reachable scene's models so an authoritative switch lands on parsed geometry.
-// `warmAll` is idempotent (a parsed template short-circuits), so re-entry from
-// rapid scene flips is harmless.
+// Upgrade each declared entity's placeholder box to its freshly-parsed glb clone
+// WITHOUT the collateral damage a full `loadScene` re-apply would cause. loadScene
+// disposes every mesh and stops every animation, which would (a) WIPE entities other
+// clients spawned via Layer 2 `spawn` (broadcast runtime entities aren't in the
+// catalog scene), (b) STOP the locally-spinning relic, and (c) RE-HIDE the
+// just-revealed rune (declared `visible:false`). Instead we re-spawn entities one by
+// one — `spawn()` rebuilds a single mesh in place and leaves the rest of the world
+// untouched — and SKIP any entity whose live runtime state has diverged from its
+// declared state (a running animation, or a visibility that no longer matches the
+// declaration), so a presentational effect already applied isn't clobbered by the
+// glb upgrade.
+//
+// Residual (this is the browser seam ABOVE the XrSceneHost contract — Preview/MCP
+// smoke only, no headless test): a diverged entity (a spinning relic / a revealed
+// rune) keeps its placeholder box until the next clean rebuild, e.g. the next scene
+// switch. Acceptable: prefetch usually parses the next scene's models well before it
+// commits, so a fresh switch lands straight on glb, and the divergence window here
+// is tiny.
+function reskin(scene: Scene): void {
+  for (const entity of scene.entities) {
+    const live = view.runtime.getEntity(entity.id);
+    // Built but diverged from its declaration → leave the live state alone.
+    if (live !== undefined) {
+      const declaredVisible = entity.visible ?? true;
+      if (live.animations.length > 0 || live.visible !== declaredVisible) continue;
+    }
+    // Fresh, undiverged, or not-yet-built → (re)spawn so the box becomes a glb clone.
+    view.runtime.spawn(entity);
+  }
+}
+
+// Fetch + parse the committed scene's glb models, then re-skin its placeholder boxes
+// into real glb clones; speculatively warm the next reachable scene's models so an
+// authoritative switch lands on parsed geometry. `warmAll` is idempotent (a parsed
+// template short-circuits), so re-entry from rapid scene flips is harmless.
 async function warmCurrentScene(): Promise<void> {
   const sceneId = client.currentSceneId;
   if (sceneId === undefined) return;
@@ -151,10 +245,10 @@ async function warmCurrentScene(): Promise<void> {
   const { assets } = resolveSceneAssets(scene, manifest);
   await glb.warmAll(assets, view.scene);
 
-  // Re-apply only if still on the same committed scene (a switch may have landed
-  // mid-parse). loadScene is sync + idempotent: it now clones the fresh templates
-  // where it previously drew boxes.
-  if (client.currentSceneId === sceneId) view.runtime.loadScene(scene);
+  // Re-skin only if still on the same committed scene (a switch may have landed
+  // mid-parse); the guarded per-entity spawn now clones the fresh templates where it
+  // previously drew boxes, without disturbing live presentational state.
+  if (client.currentSceneId === sceneId) reskin(scene);
 
   // Prefetch next reachable scenes so a later switch renders glb immediately.
   const { prefetch } = planPrefetch({ current: scene, catalog, manifest });
@@ -192,6 +286,13 @@ const gaze = new GazeTracker((entityId: string): number => {
 // A gaze held across an authoritative scene switch must not carry stale dwell into
 // the new world, so re-arm whenever the committed scene id changes.
 let gazeScene = client.currentSceneId;
+// Throttle the FPS readout to ~4 Hz so we're not writing DOM 72+ times a second.
+// NOTE: this 2D HUD is only visible in the desktop/2D mirror — it does NOT render
+// inside the headset during an immersive session. For the authoritative on-device
+// 72 FPS check use OVR Metrics Tool / MQDH / `adb logcat -s VrApi` (see the manual
+// verification steps); `engine.getFps()` still reflects the real XR frame rate, so
+// remote-inspecting the Quest browser from desktop Chrome shows it live.
+let fpsAccum = 0;
 view.scene.onBeforeRenderObservable.add(() => {
   if (client.currentSceneId !== gazeScene) {
     gazeScene = client.currentSceneId;
@@ -200,6 +301,11 @@ view.scene.onBeforeRenderObservable.add(() => {
   const target = view.gazeTarget();
   gazeEl.textContent = target ?? "—";
   const dt = view.scene.getEngine().getDeltaTime() / 1000;
+  fpsAccum += dt;
+  if (fpsAccum >= 0.25) {
+    fpsAccum = 0;
+    fpsEl.textContent = `${Math.round(view.engine.getFps())}`;
+  }
   for (const event of gaze.update(target, dt)) client.interact(event);
 });
 
@@ -210,14 +316,31 @@ client.ready.then(
     render();
   },
   (err: unknown) => {
-    statusEl.textContent = `disconnected (${String(err)}) — is the dev WS server on :8787?`;
+    statusEl.textContent = `disconnected (${String(err)}) — is the room server reachable at ${wsUrl}?`;
     statusEl.dataset["state"] = "err";
   },
 );
 
+// Host leaves the lobby → the room goes `active` → the server broadcasts a
+// `roomPhase` everyone adopts, which unlocks Select door for all members. The
+// registry guards it (non-host / already-active is a no-op), so a stray click is
+// harmless.
+startBtn.addEventListener("click", () => {
+  client.start();
+});
+
+// Pick a different room: rewrite `?room=` (preserving other params like `?ws=` /
+// `?emulate=`) and reload, so a fresh client binds to the new room.
+joinBtn.addEventListener("click", () => {
+  const params = new URLSearchParams(location.search);
+  params.set("room", roomInput.value.trim() || "room-a");
+  location.search = params.toString();
+});
+
 // Player interaction: select the door. Its loadScene trigger is authoritative, so
 // this becomes a requestSwitch — the server runs the all-ready handshake and every
-// client (including this one) commits room-2 together.
+// client (including this one) commits room-2 together. (Disabled until the room is
+// active; see render().)
 selectBtn.addEventListener("click", () => {
   client.interact({ type: "select", entityId: "door" });
 });

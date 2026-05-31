@@ -105,6 +105,14 @@ function reachableSceneIds(scene: Scene): string[] {
  * are implicitly cached (its world is on screen), so a model shared with a next
  * scene — the door lives in both rooms — is never re-fetched. Pure: it returns
  * the plan; fetching is the adapter's job.
+ *
+ * **Layer 2 reachability.** `reachableSceneIds` only sees Layer 1 `loadScene`
+ * triggers; a scene reached purely through a Layer 2 sandbox `loadScene(...)`
+ * call is invisible to static analysis and would always be cold-downloaded. The
+ * optional `reachable` override lets the caller feed in extra next-scene ids it
+ * knows about out-of-band (e.g. the `loadScene` targets a script may emit), which
+ * are unioned with the Layer 1 set — first the declared triggers, then the
+ * supplied ids, deduplicated — so those scenes get prefetched too.
  */
 export function planPrefetch(args: {
   current: Scene;
@@ -112,6 +120,12 @@ export function planPrefetch(args: {
   manifest: AssetManifest;
   /** Model ids already in memory beyond the current scene's (optional). */
   cached?: Iterable<string>;
+  /**
+   * Extra reachable next-scene ids beyond the Layer 1 `loadScene` triggers —
+   * e.g. Layer 2 sandbox `loadScene` targets a static scan can't see. Unioned
+   * with (and deduplicated against) the declared triggers.
+   */
+  reachable?: Iterable<string>;
 }): PrefetchPlan {
   const { current, catalog, manifest } = args;
   const cached = new Set<string>(args.cached ?? []);
@@ -123,7 +137,17 @@ export function planPrefetch(args: {
   const unknownScenes: string[] = [];
   const planned = new Set<string>();
 
-  for (const sceneId of reachableSceneIds(current)) {
+  // Layer 1 triggers first, then any caller-supplied (e.g. Layer 2) targets;
+  // dedup across both so an id reachable both ways is planned once, in order.
+  const reachableScenes: string[] = [];
+  const seenScene = new Set<string>();
+  for (const id of [...reachableSceneIds(current), ...(args.reachable ?? [])]) {
+    if (seenScene.has(id)) continue;
+    seenScene.add(id);
+    reachableScenes.push(id);
+  }
+
+  for (const sceneId of reachableScenes) {
     const next = catalog[sceneId];
     if (next === undefined) {
       unknownScenes.push(sceneId);

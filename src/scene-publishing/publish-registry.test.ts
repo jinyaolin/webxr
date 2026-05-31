@@ -195,6 +195,34 @@ describe("buildDeployCatalog", () => {
   it("is empty for an empty repository", () => {
     expect(buildDeployCatalog(emptyStore(), {})).toEqual({ catalog: {}, excluded: [] });
   });
+
+  it("keys the catalog by the scene's runtime sceneId, not the project id", () => {
+    // Project id "proj-1" holds a scene whose runtime sceneId is "level-1".
+    const store = storeWith(["proj-1", scene("level-1")]);
+    const { catalog } = buildDeployCatalog(store, { "proj-1": approvedRecord("proj-1", 1) });
+    // The room/client load by sceneId, so the catalog is keyed by it — the
+    // project id is deliberately NOT a key.
+    expect(Object.keys(catalog)).toEqual(["level-1"]);
+    expect(catalog["level-1"]).toEqual(scene("level-1"));
+    expect(catalog["proj-1"]).toBeUndefined();
+  });
+
+  it("withholds a later project that clashes on sceneId, keeping the first (id order)", () => {
+    // Two approved projects whose approved scenes share a runtime sceneId — a
+    // genuine deploy ambiguity. "a" (first in id order) keeps the slot.
+    const store = storeWith(["a", scene("shared")], ["b", scene("shared")]);
+    const reviews: ReviewMap = {
+      a: approvedRecord("a", 1),
+      b: approvedRecord("b", 1),
+    };
+    const { catalog, excluded } = buildDeployCatalog(store, reviews);
+    expect(Object.keys(catalog)).toEqual(["shared"]);
+    expect(catalog["shared"]).toEqual(scene("shared"));
+    // The loser is audited, not silently overwritten.
+    expect(excluded).toEqual([
+      { projectId: "b", block: { reason: "scene_id_conflict", sceneId: "shared", claimedBy: "a" } },
+    ]);
+  });
 });
 
 describe("PublishRegistry façade", () => {
@@ -214,5 +242,18 @@ describe("PublishRegistry façade", () => {
 
     registry.update(store, { "room-1": approvedRecord("room-1", 1) });
     expect(registry.canDeploy("room-1")).toBe(true);
+  });
+
+  it("gates canDeploy by runtime sceneId, while resolve stays keyed by project id", () => {
+    // Project id "proj-1" ≠ its scene's runtime sceneId "level-1".
+    const store = storeWith(["proj-1", scene("level-1")]);
+    const registry = new PublishRegistry(store, { "proj-1": approvedRecord("proj-1", 1) });
+
+    // The gate the room consults speaks sceneId (loadScene targets / client catalog).
+    expect(registry.canDeploy("level-1")).toBe(true);
+    expect(registry.canDeploy("proj-1")).toBe(false); // the project id is NOT a runtime target
+    // The authoring lookup is still per-project (by project id).
+    expect(registry.resolve("proj-1")).toMatchObject({ ok: true, version: 1 });
+    expect(Object.keys(registry.catalog().catalog)).toEqual(["level-1"]);
   });
 });

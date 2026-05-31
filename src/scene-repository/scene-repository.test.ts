@@ -231,6 +231,45 @@ describe("snapshot isolation (structuredClone on write)", () => {
   });
 });
 
+describe("snapshot isolation (read returns clones, not live aliases)", () => {
+  it("getVersion hands back a scene the caller cannot mutate into the store", () => {
+    const store = seeded("s", scene("s", [entity("a")]));
+    const got = getVersion(store, "s", 1)!;
+    got.scene.entities[0]!.id = "mutated";
+    got.scene.entities.push(entity("b"));
+    // The store is untouched: a fresh read still sees the original content.
+    const fresh = getVersion(store, "s", 1)!.scene;
+    expect(fresh.entities).toHaveLength(1);
+    expect(fresh.entities[0]?.id).toBe("a");
+  });
+
+  it("getLatest hands back a clone, not the stored revision", () => {
+    const store = seeded("s", scene("s", [entity("a")]));
+    const got = getLatest(store, "s")!;
+    got.scene.entities[0]!.id = "mutated";
+    expect(getLatest(store, "s")?.scene.entities[0]?.id).toBe("a");
+  });
+
+  it("getHistory clones each revision's scene, not just the array", () => {
+    let store = seeded("s", scene("s", [entity("a")]));
+    store = (saveVersion(store, "s", scene("s", [entity("b")])) as { store: SceneStore }).store;
+    const history = getHistory(store, "s")!;
+    // Mutating a scene reached through the history must not rewrite the store.
+    history[0]!.scene.entities[0]!.id = "mutated";
+    expect(getVersion(store, "s", 1)?.scene.entities[0]?.id).toBe("a");
+  });
+
+  it("two reads of the same revision are independent objects", () => {
+    const store = seeded("s", scene("s", [entity("a")]));
+    const first = getVersion(store, "s", 1)!;
+    const second = getVersion(store, "s", 1)!;
+    expect(first).not.toBe(second);
+    expect(first.scene).not.toBe(second.scene);
+    first.scene.entities[0]!.id = "mutated";
+    expect(second.scene.entities[0]?.id).toBe("a");
+  });
+});
+
 describe("SceneRepository façade", () => {
   it("creates, saves, and reads the latest revision", () => {
     const repo = new SceneRepository();

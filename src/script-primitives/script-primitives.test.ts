@@ -7,6 +7,8 @@ import {
   routePrimitives,
   type ScriptPrimitive,
 } from "./script-primitives.js";
+import { applyEffects, DEFAULT_LOOP, DEFAULT_VOLUME } from "../interpreter/interpret.js";
+import { FakeSceneRuntime } from "../runtime/fake-scene-runtime.js";
 
 const worldSet: ScriptPrimitive = { op: "worldSet", key: "score", value: 11 };
 const loadScene: ScriptPrimitive = { op: "loadScene", sceneId: "bonus" };
@@ -38,6 +40,14 @@ describe("ScriptPrimitiveSchema — whitelist (the capability ceiling)", () => {
     expect(ScriptPrimitiveSchema.safeParse({ op: "worldSet", key: "k", value: [1, 2] }).success).toBe(false);
     expect(ScriptPrimitiveSchema.safeParse({ op: "worldSet", key: "k", value: { a: 1 } }).success).toBe(false);
     expect(ScriptPrimitiveSchema.safeParse({ op: "worldSet", key: "k", value: null }).success).toBe(false);
+  });
+
+  it("rejects a non-finite numeric world value (±Infinity / NaN)", () => {
+    // worldSet writes authoritative KV; ±Infinity poisons every downstream
+    // score/progress reduce and serializes as null in JSON, so it is gated out.
+    expect(ScriptPrimitiveSchema.safeParse({ op: "worldSet", key: "k", value: Infinity }).success).toBe(false);
+    expect(ScriptPrimitiveSchema.safeParse({ op: "worldSet", key: "k", value: -Infinity }).success).toBe(false);
+    expect(ScriptPrimitiveSchema.safeParse({ op: "worldSet", key: "k", value: NaN }).success).toBe(false);
   });
 
   it("rejects an unknown op (anything outside the whitelist)", () => {
@@ -128,6 +138,13 @@ describe("classifyPrimitive — primitive → effect", () => {
     expect(classifyPrimitive(playSound)).toMatchObject({ volume: 1 });
   });
 
+  it("fills omitted optionals with the interpreter's exported defaults (single source)", () => {
+    // The defaults are imported from the interpreter, not re-declared here, so a
+    // Layer 2 default-filled command equals the Layer 1 one by construction.
+    expect(classifyPrimitive(playAnim)).toMatchObject({ loop: DEFAULT_LOOP });
+    expect(classifyPrimitive(playSound)).toMatchObject({ volume: DEFAULT_VOLUME });
+  });
+
   it("honors supplied optional values over defaults", () => {
     expect(classifyPrimitive({ op: "playAnim", target: "r", clip: "c", loop: true })).toMatchObject({ loop: true });
     expect(classifyPrimitive({ op: "playSound", sound: "s", volume: 0.25 })).toMatchObject({ volume: 0.25 });
@@ -166,5 +183,35 @@ describe("routePrimitives — the §3.2.1 split of a sandbox-eval batch", () => 
 
   it("returns empty buckets for an empty batch", () => {
     expect(routePrimitives([])).toEqual({ commands: [], intents: [], rejected: [] });
+  });
+});
+
+describe("Layer 2 target existence is enforced downstream, not at parse time", () => {
+  // The Layer 2 gate is structural-only on purpose (see parsePrimitive's doc): a
+  // sandbox runs against a live, evolving world, so a name can only be bound at
+  // dispatch time — on the host (presentational) or the server (authoritative).
+  it("accepts a presentational primitive whose target names no known entity", () => {
+    expect(parsePrimitive({ op: "setVisible", target: "does-not-exist", visible: true }).ok).toBe(true);
+    expect(parsePrimitive({ op: "playAnim", target: "ghost", clip: "spin" }).ok).toBe(true);
+  });
+
+  it("applies missing-target commands as runtime no-ops, never throwing", () => {
+    // Route a batch of presentational primitives that all target an entity the
+    // host never built, then dispatch the commands the very same way the client
+    // does (applyEffects → XrSceneHost). The host must swallow them — the same
+    // no-op runSceneHostContract pins — so a stale sandbox can't crash a client.
+    const routing = routePrimitives([
+      { op: "playAnim", target: "ghost", clip: "spin" },
+      { op: "setVisible", target: "ghost", visible: false },
+      { op: "playSound", sound: "chime" },
+    ]);
+    expect(routing.commands).toHaveLength(3);
+
+    const host = new FakeSceneRuntime();
+    expect(() => applyEffects(routing.commands, host)).not.toThrow();
+    // The targeted entity still doesn't exist; the only observable effect is the
+    // target-less playSound, proving the dispatch ran and merely no-op'd the rest.
+    expect(host.getEntity("ghost")).toBeUndefined();
+    expect(host.soundsPlayed).toEqual([{ sound: "chime", volume: 1 }]);
   });
 });

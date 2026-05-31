@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { NullEngine, Scene as BabylonScene, MeshBuilder } from "@babylonjs/core";
+import { NullEngine, Scene as BabylonScene, MeshBuilder, Quaternion } from "@babylonjs/core";
 import { BabylonSceneRuntime, type EntityMeshFactory } from "./babylon-scene-runtime.js";
 import { runSceneHostContract } from "./scene-host-contract.js";
 import type { Scene } from "../scene-schema/scene-schema.js";
@@ -26,6 +26,7 @@ describe("BabylonSceneRuntime — real engine integration", () => {
     runtime.loadScene(oneBox);
     expect(runtime.hasMesh("box")).toBe(true);
   });
+
 
   it("disposes meshes from the scene graph when the world is replaced", () => {
     runtime = new BabylonSceneRuntime();
@@ -58,6 +59,36 @@ describe("BabylonSceneRuntime — real engine integration", () => {
     expect(runtime.runningAnimationCount()).toBe(1);
     expect(runtime.getEntity("box")!.animations).toEqual([{ clip: "open", loop: false }]);
   });
+
+  it("stops the prior animatable when a target replays, so they don't leak", () => {
+    runtime = new BabylonSceneRuntime();
+    runtime.loadScene(oneBox);
+    // Re-triggering playAnim on the same mesh (e.g. a re-armed gaze) must replace
+    // the running animatable, not stack a second one onto the scene.
+    runtime.playAnim("box", "spin", true);
+    runtime.playAnim("box", "spin", true);
+    runtime.playAnim("box", "spin", true);
+    expect(runtime.runningAnimationCount()).toBe(1);
+  });
+
+  it("stops a running animation when its entity is despawned", () => {
+    runtime = new BabylonSceneRuntime();
+    runtime.loadScene(oneBox);
+    runtime.playAnim("box", "spin", true);
+    expect(runtime.runningAnimationCount()).toBe(1);
+    runtime.despawn("box");
+    expect(runtime.runningAnimationCount()).toBe(0);
+  });
+
+  it("stops a running animation when a target is re-spawned in place", () => {
+    runtime = new BabylonSceneRuntime();
+    runtime.loadScene(oneBox);
+    runtime.playAnim("box", "spin", true);
+    expect(runtime.runningAnimationCount()).toBe(1);
+    // A box→glb re-skin re-spawns the same id; the old animatable must stop.
+    runtime.spawn({ id: "box", model: "box.glb", transform: { position: [1, 2, 3] } });
+    expect(runtime.runningAnimationCount()).toBe(0);
+  });
 });
 
 // The on-device seam: a caller (the browser page) owns a real Engine + Scene and
@@ -83,6 +114,34 @@ describe("BabylonSceneRuntime — injected scene (on-device seam)", () => {
       runtime.dispose();
       expect(injected.isDisposed).toBe(false);
       expect(injected.getMeshByName("box")).not.toBeNull();
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it("stamps metadata.entityId on built and spawned meshes so gaze resolves the real entity", () => {
+    const engine = new NullEngine();
+    const injected = new BabylonScene(engine);
+    try {
+      const runtime = new BabylonSceneRuntime(injected);
+      const tagOf = (name: string) =>
+        (injected.getMeshByName(name)!.metadata as { entityId?: string }).entityId;
+
+      // loadScene-built mesh carries the tag. The browser page's gaze raycast
+      // resolves a hit by this tag (not by `name`, which non-entity meshes like
+      // VR controller models also carry), so a pick can only ever feed a genuine
+      // entity id into the GazeTracker.
+      runtime.loadScene(oneBox);
+      expect(tagOf("box")).toBe("box");
+
+      // A spawned entity (Layer 2 spawn / box→glb re-skin) is tagged too, and a
+      // re-spawn in place re-tags the fresh mesh.
+      runtime.spawn({ id: "treasure", model: "t.glb", transform: { position: [0, 0, 0] } });
+      expect(tagOf("treasure")).toBe("treasure");
+      runtime.spawn({ id: "treasure", model: "t.glb", transform: { position: [1, 1, 1] } });
+      expect(tagOf("treasure")).toBe("treasure");
+
+      runtime.dispose();
     } finally {
       engine.dispose();
     }
@@ -130,10 +189,11 @@ describe("BabylonSceneRuntime — EntityMeshFactory seam (glb instantiation)", (
       ]);
 
       // The factory's mesh is adopted: addressable by entity id (not the
-      // factory's own name), and still carrying the factory's tag.
+      // factory's own name), still carrying the factory's tag, and additionally
+      // stamped with the runtime's `entityId` gaze tag (merged, not clobbered).
       const relic = injected.getMeshByName("relic");
       expect(relic).not.toBeNull();
-      expect(relic!.metadata).toEqual({ fromFactory: true });
+      expect(relic!.metadata).toEqual({ fromFactory: true, entityId: "relic" });
       expect(injected.getMeshByName("glb:relic")).toBeNull();
 
       // The runtime owns transform + visibility no matter where the mesh came from.
@@ -163,12 +223,16 @@ describe("BabylonSceneRuntime — EntityMeshFactory seam (glb instantiation)", (
       const runtime = new BabylonSceneRuntime(injected, factory);
       runtime.loadScene(richScene);
 
-      // relic came from the factory…
-      expect(injected.getMeshByName("relic")!.metadata).toEqual({ fromFactory: true });
-      // …while plinth is a runtime-built placeholder box (no factory tag).
+      // relic came from the factory (its tag preserved, plus the entityId tag)…
+      expect(injected.getMeshByName("relic")!.metadata).toEqual({
+        fromFactory: true,
+        entityId: "relic",
+      });
+      // …while plinth is a runtime-built placeholder box: no factory tag, but it
+      // still gets the runtime's entityId gaze tag.
       const plinth = injected.getMeshByName("plinth");
       expect(plinth).not.toBeNull();
-      expect(plinth!.metadata).toBeNull();
+      expect(plinth!.metadata).toEqual({ entityId: "plinth" });
 
       runtime.dispose();
     } finally {
@@ -189,6 +253,40 @@ describe("BabylonSceneRuntime — EntityMeshFactory seam (glb instantiation)", (
       runtime.loadScene({ version: 1, sceneId: "s2", entities: [] });
       expect(injected.getMeshByName("relic")).toBeNull();
       expect(injected.getMeshByName("plinth")).toBeNull();
+
+      runtime.dispose();
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it("clears a factory mesh's rotationQuaternion so the declared Euler rotation wins", () => {
+    const engine = new NullEngine();
+    const injected = new BabylonScene(engine);
+    try {
+      // A glb-style mesh arriving pre-oriented via a quaternion (as the glTF
+      // loader produces). Without clearing it, Babylon would render THIS and
+      // ignore the declared Euler rotation the runtime assigns.
+      const factory: EntityMeshFactory = (_entity, scene) => {
+        const mesh = MeshBuilder.CreateBox("glb-root", { size: 1 }, scene);
+        mesh.rotationQuaternion = Quaternion.RotationYawPitchRoll(1, 0.5, 0.25);
+        return mesh;
+      };
+      const runtime = new BabylonSceneRuntime(injected, factory);
+      runtime.loadScene({
+        version: 1,
+        sceneId: "s",
+        entities: [
+          { id: "box", model: "x.glb", transform: { position: [0, 0, 0], rotation: [0.1, 0.2, 0.3] } },
+        ],
+      });
+
+      // The quaternion is cleared, so the Euler rotation is authoritative — both
+      // on the mesh itself and through the contract's getEntity.
+      const mesh = injected.getMeshByName("box")!;
+      expect(mesh.rotationQuaternion).toBeNull();
+      expect([mesh.rotation.x, mesh.rotation.y, mesh.rotation.z]).toEqual([0.1, 0.2, 0.3]);
+      expect(runtime.getEntity("box")?.rotation).toEqual([0.1, 0.2, 0.3]);
 
       runtime.dispose();
     } finally {

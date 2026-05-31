@@ -40,8 +40,14 @@ export interface Intent {
 
 export type Effect = Command | Intent;
 
-const DEFAULT_LOOP = false;
-const DEFAULT_VOLUME = 1;
+/**
+ * Presentational defaults shared with the Layer 2 vocabulary. Exported so
+ * `script-primitives` imports them rather than re-declaring its own copies — a
+ * Layer 2 `playAnim`/`playSound` and a Layer 1 one stay byte-identical because
+ * the default that fills an omitted `loop`/`volume` is literally the same value.
+ */
+export const DEFAULT_LOOP = false;
+export const DEFAULT_VOLUME = 1;
 
 function toEffect(action: Action): Effect {
   switch (action.type) {

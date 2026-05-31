@@ -91,6 +91,19 @@ function latestOf(history: SceneHistory): SceneVersion {
   return history.versions[history.versions.length - 1]!;
 }
 
+/**
+ * Return a read-safe copy of a revision: metadata is shallow-copied and the scene
+ * is deep-cloned, so a caller that mutates what it gets back cannot reach into the
+ * stored (committed) revision. Mirrors the write-side snapshot in `makeVersion` —
+ * reads and writes are symmetric, so invariant #2 ("stored content is a snapshot")
+ * holds on *both* sides of the boundary: without this, `getLatest`/`getVersion`/
+ * `getHistory` hand out live aliases and a caller editing the returned `scene`
+ * silently rewrites history (and any approval already keyed to that revision).
+ */
+function cloneVersion(v: SceneVersion): SceneVersion {
+  return { ...v, scene: structuredClone(v.scene) };
+}
+
 /** Build a snapshot revision, conditionally attaching optional provenance. */
 function makeVersion(
   version: number,
@@ -185,13 +198,16 @@ export function deleteScene(store: SceneStore, sceneId: string): SceneStoreResul
   return { ok: true, store: { scenes } };
 }
 
-/** The newest revision of a project, or `undefined` if it doesn't exist. */
+/**
+ * The newest revision of a project, or `undefined` if it doesn't exist. Returns a
+ * read-safe clone (see {@link cloneVersion}), so callers can't mutate the store.
+ */
 export function getLatest(store: SceneStore, sceneId: string): SceneVersion | undefined {
   const history = store.scenes[sceneId];
-  return history === undefined ? undefined : latestOf(history);
+  return history === undefined ? undefined : cloneVersion(latestOf(history));
 }
 
-/** A specific revision of a project, or `undefined` if absent. */
+/** A specific revision of a project (read-safe clone), or `undefined` if absent. */
 export function getVersion(
   store: SceneStore,
   sceneId: string,
@@ -199,13 +215,18 @@ export function getVersion(
 ): SceneVersion | undefined {
   const history = store.scenes[sceneId];
   if (history === undefined) return undefined;
-  return history.versions.find((v) => v.version === version);
+  const found = history.versions.find((v) => v.version === version);
+  return found === undefined ? undefined : cloneVersion(found);
 }
 
-/** A project's full revision history (a copy), or `undefined` if absent (FR-E5). */
+/**
+ * A project's full revision history, or `undefined` if absent (FR-E5). Each
+ * revision is a read-safe clone, so neither the array nor any scene in it aliases
+ * the store.
+ */
 export function getHistory(store: SceneStore, sceneId: string): SceneVersion[] | undefined {
   const history = store.scenes[sceneId];
-  return history === undefined ? undefined : [...history.versions];
+  return history === undefined ? undefined : history.versions.map(cloneVersion);
 }
 
 /** Summary of every project, sorted by id for a stable listing (FR-E1). */

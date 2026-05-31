@@ -26,19 +26,33 @@
       }
       button:hover:not(:disabled) { background: #30363d; }
       button:disabled { opacity: 0.45; cursor: not-allowed; }
+      input {
+        flex: 1; min-width: 0; padding: 7px 10px; font: inherit; font-size: 12px;
+        color: #e6edf3; background: #0d1117; border: 1px solid #30363d; border-radius: 7px;
+      }
+      input:focus { outline: none; border-color: #58a6ff; }
     </style>
   </head>
   <body>
     <canvas id="xr"></canvas>
     <div id="hud">
-      <h1>WebXR Scene Room · Phase 0</h1>
+      <h1>WebXR Scene Room · Phase 2</h1>
       <div class="row"><span class="k">status</span><span class="v" id="status" data-state="">connecting…</span></div>
       <div class="row"><span class="k">player</span><span class="v" id="player">—</span></div>
+      <div class="row"><span class="k">room</span><span class="v" id="room">—</span></div>
+      <div class="row"><span class="k">phase</span><span class="v" id="phase">—</span></div>
+      <div class="row"><span class="k">host</span><span class="v" id="host">—</span></div>
       <div class="row"><span class="k">scene</span><span class="v" id="scene">—</span></div>
+      <div class="row"><span class="k">fps</span><span class="v" id="fps">—</span></div>
       <div class="row"><span class="k">gaze</span><span class="v" id="gaze">—</span></div>
       <div class="row"><span class="k">missing</span><span class="v" id="missing">none</span></div>
       <div class="btns">
-        <button id="select">Select door</button>
+        <input id="room-input" placeholder="room id" aria-label="room id" />
+        <button id="join">Join room</button>
+      </div>
+      <div class="btns">
+        <button id="start" disabled>Start</button>
+        <button id="select" disabled>Select door</button>
         <button id="vr" disabled>VR…</button>
       </div>
     </div>

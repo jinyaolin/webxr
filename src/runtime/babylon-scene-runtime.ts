@@ -105,6 +105,9 @@ export class BabylonSceneRuntime implements ObservableSceneHost {
   despawn(id: string): void {
     const mesh = this.meshes.get(id);
     if (mesh === undefined) return;
+    // Stop any animatable driving this mesh before disposing, so removing a
+    // spinning entity doesn't leave its animation running on the scene.
+    this.scene.stopAnimation(mesh);
     mesh.dispose();
     this.meshes.delete(id);
     this.animations.delete(id);
@@ -112,9 +115,14 @@ export class BabylonSceneRuntime implements ObservableSceneHost {
 
   /** Build one entity's mesh into the live scene (shared by loadScene and spawn). */
   private build(entity: Entity): void {
-    // A re-spawn of an existing id replaces its mesh; dispose the old one so the
-    // engine doesn't leak the previous geometry. (loadScene already cleared all.)
-    this.meshes.get(entity.id)?.dispose();
+    // A re-spawn of an existing id replaces its mesh; stop any animatable on the
+    // old mesh and dispose it so the engine leaks neither geometry nor a running
+    // animation. (loadScene already stopped everything and cleared the map.)
+    const existing = this.meshes.get(entity.id);
+    if (existing !== undefined) {
+      this.scene.stopAnimation(existing);
+      existing.dispose();
+    }
     // The factory supplies real glb geometry when it can; otherwise (no factory,
     // or bytes not yet loaded) we render a placeholder box. The runtime owns
     // placement and lifecycle regardless of which mesh came back.
@@ -122,10 +130,27 @@ export class BabylonSceneRuntime implements ObservableSceneHost {
       this.instantiate?.(entity, this.scene) ??
       MeshBuilder.CreateBox(entity.id, { size: 1 }, this.scene);
     // A glb root arrives under its own name; rename so the mesh is addressable
-    // by entity id (gaze picking, getEntity, setVisible all key on it).
+    // by entity id (getEntity, setVisible all key on it).
     mesh.name = entity.id;
+    // Also stamp the entity id into `metadata` — the authoritative tag for gaze
+    // picking. A glb load can introduce extra child meshes (and the scene holds
+    // non-entity meshes too: VR controller models, the camera's pick helpers),
+    // so resolving a raycast hit by `name` alone could feed a fake id into the
+    // GazeTracker. The browser page walks a picked mesh (and its parents) to this
+    // tag to recover the real entity id, ignoring untagged meshes entirely.
+    mesh.metadata = { ...((mesh.metadata as Record<string, unknown> | null) ?? {}), entityId: entity.id };
     const t = entity.transform;
     mesh.position = new Vector3(...t.position);
+    // A glb-derived mesh can arrive with a `rotationQuaternion` set (the glTF
+    // loader orients nodes via quaternions). Babylon then derives the world
+    // matrix from THAT and silently ignores the Euler `mesh.rotation` we assign
+    // below — so the declared rotation would not render, and the contract's
+    // getEntity (which reads back `mesh.rotation`, the value we set) wouldn't
+    // even catch the discrepancy. Clear it so our declared Euler transform is
+    // always authoritative: the seam's contract is that the runtime owns the
+    // transform and the factory only supplies geometry. (For a box, or a glb
+    // whose quaternion is already null, this is a harmless no-op.)
+    mesh.rotationQuaternion = null;
     // Babylon's mesh defaults already match our identity (rotation 0, scale 1),
     // so an omitted transform field needs no assignment.
     if (t.rotation !== undefined) mesh.rotation = new Vector3(...t.rotation);
@@ -138,6 +163,13 @@ export class BabylonSceneRuntime implements ObservableSceneHost {
   playAnim(target: string, clip: string, loop: boolean): void {
     const mesh = this.meshes.get(target);
     if (mesh === undefined) return;
+
+    // Stop any animatable already driving this mesh before starting a new one.
+    // `beginAnimation` spins up a fresh animatable each call and reassigning
+    // `mesh.animations` only drops the reference — the old animatable keeps
+    // running — so without this a re-triggered playAnim (e.g. a re-armed gaze on
+    // the relic) would leak animatables and inflate `runningAnimationCount`.
+    this.scene.stopAnimation(mesh);
 
     const anim = new Animation(
       clip,
