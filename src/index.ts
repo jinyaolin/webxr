@@ -11,6 +11,7 @@ export * from "./assets/asset-pipeline.js";
 export * from "./assets/asset-loader.js";
 export * from "./scene-diff/scene-diff.js";
 export * from "./scene-repository/scene-repository.js";
+export * from "./scene-publishing/publish-registry.js";
 export * from "./room-snapshot/room-session.js";
 // Pure room-server brain only; the `ws` transport (websocket-room-server.ts) is
 // deliberately NOT re-exported so headless/browser consumers don't pull in `ws`.
