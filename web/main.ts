@@ -1,0 +1,245 @@
+import { XRDevice, metaQuest3 } from "iwer";
+import { SceneView } from "./scene-view.js";
+import { BrowserRoomClient } from "./browser-room-client.js";
+import { GlbMeshFactory } from "./glb-mesh-factory.js";
+import { GazeTracker } from "../src/interaction/gaze-tracker.js";
+import { AssetLoader, createFetchAssetSource } from "../src/assets/asset-loader.js";
+import { resolveSceneAssets, planPrefetch } from "../src/assets/asset-pipeline.js";
+import type { AssetManifest } from "../src/assets/asset-pipeline.js";
+import type { SceneCatalog } from "../src/client/room-client-logic.js";
+import type { Scene } from "../src/scene-schema/scene-schema.js";
+
+/**
+ * Phase 0 front-end page: the first place the whole stack runs in a real browser.
+ * It wires the REAL `BabylonSceneRuntime` (WebGL/WebXR) to the REAL room client
+ * over a live socket, so a player interaction drives the authoritative
+ * scene-switch handshake and the engine swaps worlds — the same path the headless
+ * end-to-end test proves, now with pixels and an immersive session.
+ *
+ * IWER (Meta's WebXR emulation runtime) injects a Quest 3 so desktop Chromium
+ * reports `immersive-vr` as supported; on a real headset this block is a no-op
+ * because `navigator.xr` already speaks to the device.
+ */
+
+// --- WebXR emulation (dev only; harmless on a real device) -------------------
+new XRDevice(metaQuest3).installRuntime();
+
+// --- Scene catalog: ids → Layer 1 content (Phase 0 stand-in for asset delivery)
+//
+// Each entity references a glb by model name; the GlbMeshFactory below fetches +
+// parses those bytes and the runtime instantiates a real (coloured) glb mesh per
+// entity, falling back to a grey placeholder box until the bytes arrive. The
+// runtime honours the full transform either way, so position + rotation + scale
+// turn each unit cube into a recognisable little room: a floor slab, framing
+// pillars, a door. The door keeps id "door" in BOTH rooms so the single HUD
+// "Select door" button toggles back and forth — selecting it is authoritative,
+// so the server runs the all-ready handshake and every client commits together.
+const roomOne: Scene = {
+  version: 1,
+  sceneId: "room-1",
+  entities: [
+    { id: "floor", model: "floor.glb", transform: { position: [0, -0.6, -1.5], scale: [6, 0.2, 6] } },
+    { id: "pillar-left", model: "pillar.glb", transform: { position: [-1.8, 0.5, -2.5], scale: [0.3, 2.2, 0.3] } },
+    { id: "pillar-right", model: "pillar.glb", transform: { position: [1.8, 0.5, -2.5], scale: [0.3, 2.2, 0.3] } },
+    {
+      id: "door",
+      model: "door.glb",
+      transform: { position: [0, 0.9, -3], scale: [1, 1.9, 0.15] },
+      triggers: [{ on: "select", actions: [{ type: "loadScene", sceneId: "room-2" }] }],
+    },
+  ],
+};
+const roomTwo: Scene = {
+  version: 1,
+  sceneId: "room-2",
+  entities: [
+    { id: "floor", model: "floor.glb", transform: { position: [0, -0.6, -1.5], rotation: [0, 0.785, 0], scale: [5, 0.2, 5] } },
+    { id: "pedestal", model: "pedestal.glb", transform: { position: [0, -0.1, -1.8], scale: [0.9, 0.5, 0.9] } },
+    {
+      // Gaze-dwell on the relic for 1s spins it and reveals the hidden rune —
+      // both purely presentational, so they run locally (no server round-trip).
+      id: "relic",
+      model: "relic.glb",
+      transform: { position: [0, 0.6, -1.8], rotation: [0, 0.6, 0.3], scale: [0.4, 0.4, 0.4] },
+      triggers: [
+        {
+          on: "gaze",
+          duration: 1,
+          actions: [
+            { type: "playAnim", target: "relic", clip: "spin", loop: true },
+            { type: "setVisible", target: "rune", visible: true },
+          ],
+        },
+      ],
+    },
+    {
+      // Hidden until the relic is gazed at — proves the setVisible reveal path.
+      id: "rune",
+      model: "rune.glb",
+      transform: { position: [0.7, 0.7, -1.8], rotation: [0, 0, 0.4], scale: [0.18, 0.18, 0.18] },
+      visible: false,
+    },
+    {
+      id: "door",
+      model: "door.glb",
+      transform: { position: [-2, 0.9, -2], rotation: [0, 1.2, 0], scale: [1, 1.9, 0.15] },
+      triggers: [{ on: "select", actions: [{ type: "loadScene", sceneId: "room-1" }] }],
+    },
+  ],
+};
+const catalog: SceneCatalog = { "room-1": roomOne, "room-2": roomTwo };
+
+// --- DOM ---------------------------------------------------------------------
+const $ = (id: string): HTMLElement => {
+  const el = document.getElementById(id);
+  if (el === null) throw new Error(`missing #${id}`);
+  return el;
+};
+const canvas = $("xr") as HTMLCanvasElement;
+const statusEl = $("status");
+const sceneEl = $("scene");
+const gazeEl = $("gaze");
+const playerEl = $("player");
+const missingEl = $("missing");
+const selectBtn = $("select") as HTMLButtonElement;
+const vrBtn = $("vr") as HTMLButtonElement;
+
+// --- Asset delivery: manifest → loader → glb factory -------------------------
+//
+// A Layer 1 scene only *references* models by name; the bytes live as static glb
+// files (generated by `npm run gen:models` → web/models/*.glb, served by Vite at
+// /models/*). The manifest is the id→url map the pure planner resolves against;
+// AssetLoader fetches each model's bytes at most once; GlbMeshFactory parses those
+// bytes into clonable templates. Its synchronous `factory()` is injected into the
+// runtime: an entity whose model is parsed gets a real glb clone, one still
+// downloading falls back to the runtime's grey placeholder box.
+const manifest: AssetManifest = {
+  "floor.glb": { url: "/models/floor.glb" },
+  "pillar.glb": { url: "/models/pillar.glb" },
+  "door.glb": { url: "/models/door.glb" },
+  "pedestal.glb": { url: "/models/pedestal.glb" },
+  "relic.glb": { url: "/models/relic.glb" },
+  "rune.glb": { url: "/models/rune.glb" },
+};
+const loader = new AssetLoader(createFetchAssetSource());
+const glb = new GlbMeshFactory(loader);
+
+// --- Wire engine + room client ----------------------------------------------
+const view = new SceneView(canvas, glb.factory());
+const wsUrl = `ws://${location.hostname}:8787`;
+const playerId = "p-" + Math.random().toString(36).slice(2, 7);
+playerEl.textContent = playerId;
+
+const client = new BrowserRoomClient(wsUrl, playerId, view.runtime, catalog);
+
+function render(): void {
+  sceneEl.textContent = client.currentSceneId ?? "—";
+  missingEl.textContent = client.missingScenes.length === 0 ? "none" : client.missingScenes.join(", ");
+}
+
+// Fetch + parse the committed scene's glb models, then re-apply the scene so its
+// placeholder boxes upgrade to real glb clones; speculatively warm the next
+// reachable scene's models so an authoritative switch lands on parsed geometry.
+// `warmAll` is idempotent (a parsed template short-circuits), so re-entry from
+// rapid scene flips is harmless.
+async function warmCurrentScene(): Promise<void> {
+  const sceneId = client.currentSceneId;
+  if (sceneId === undefined) return;
+  const scene = catalog[sceneId];
+  if (scene === undefined) return;
+
+  const { assets } = resolveSceneAssets(scene, manifest);
+  await glb.warmAll(assets, view.scene);
+
+  // Re-apply only if still on the same committed scene (a switch may have landed
+  // mid-parse). loadScene is sync + idempotent: it now clones the fresh templates
+  // where it previously drew boxes.
+  if (client.currentSceneId === sceneId) view.runtime.loadScene(scene);
+
+  // Prefetch next reachable scenes so a later switch renders glb immediately.
+  const { prefetch } = planPrefetch({ current: scene, catalog, manifest });
+  void glb.warmAll(prefetch, view.scene);
+}
+
+// Drive asset warming off committed-scene changes (the same signal that re-renders
+// the HUD), so the first scene and every authoritative switch trigger a warm.
+let assetScene = client.currentSceneId;
+client.onUpdate = (): void => {
+  render();
+  if (client.currentSceneId !== assetScene) {
+    assetScene = client.currentSceneId;
+    void warmCurrentScene();
+  }
+};
+
+// --- Live head-gaze → dwell → presentational triggers ------------------------
+//
+// Each frame the engine raycasts the active camera's forward ray to find what the
+// gaze rests on; GazeTracker (the tested, headless brain) accumulates dwell time
+// and emits a single `gaze` RuntimeEvent the instant the per-entity threshold is
+// crossed. That event flows through the SAME client.interact path a click uses, so
+// the relic's gaze trigger spins it and reveals the rune locally — no server hop,
+// since both are presentational. Per-entity dwell thresholds are derived live from
+// the currently committed scene's `gaze` triggers; entities without one get
+// Infinity, so resting on the floor or a wall never fires anything.
+const gaze = new GazeTracker((entityId: string): number => {
+  const sceneId = client.currentSceneId;
+  const scene = sceneId === undefined ? undefined : catalog[sceneId];
+  const trigger = scene?.entities.find((e) => e.id === entityId)?.triggers?.find((t) => t.on === "gaze");
+  return trigger === undefined ? Infinity : trigger.duration ?? 0;
+});
+
+// A gaze held across an authoritative scene switch must not carry stale dwell into
+// the new world, so re-arm whenever the committed scene id changes.
+let gazeScene = client.currentSceneId;
+view.scene.onBeforeRenderObservable.add(() => {
+  if (client.currentSceneId !== gazeScene) {
+    gazeScene = client.currentSceneId;
+    gaze.reset();
+  }
+  const target = view.gazeTarget();
+  gazeEl.textContent = target ?? "—";
+  const dt = view.scene.getEngine().getDeltaTime() / 1000;
+  for (const event of gaze.update(target, dt)) client.interact(event);
+});
+
+client.ready.then(
+  () => {
+    statusEl.textContent = "connected";
+    statusEl.dataset["state"] = "ok";
+    render();
+  },
+  (err: unknown) => {
+    statusEl.textContent = `disconnected (${String(err)}) — is the dev WS server on :8787?`;
+    statusEl.dataset["state"] = "err";
+  },
+);
+
+// Player interaction: select the door. Its loadScene trigger is authoritative, so
+// this becomes a requestSwitch — the server runs the all-ready handshake and every
+// client (including this one) commits room-2 together.
+selectBtn.addEventListener("click", () => {
+  client.interact({ type: "select", entityId: "door" });
+});
+
+// Enter immersive-vr (works on Quest, and here under IWER emulation).
+view.xrSupported().then((ok) => {
+  vrBtn.disabled = !ok;
+  vrBtn.textContent = ok ? "Enter VR" : "VR unsupported";
+});
+vrBtn.addEventListener("click", () => {
+  vrBtn.textContent = "entering…";
+  view.enterXR().then(
+    () => {
+      vrBtn.textContent = "in VR";
+    },
+    (err: unknown) => {
+      vrBtn.textContent = `VR failed: ${String(err)}`;
+    },
+  );
+});
+
+render();
+
+// Expose for the in-browser smoke test to assert on.
+(window as unknown as { __room: unknown }).__room = { client, view };

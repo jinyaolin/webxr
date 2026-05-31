@@ -1,0 +1,269 @@
+import { describe, it, expect } from "vitest";
+import { RoomClientLogic } from "./room-client-logic.js";
+import type { SceneCatalog } from "./room-client-logic.js";
+import { FakeSceneRuntime } from "../runtime/fake-scene-runtime.js";
+import { runSandbox } from "../sandbox/sandbox.js";
+import type { Scene } from "../scene-schema/scene-schema.js";
+
+/**
+ * T1 unit tests for the socket-free client brain. A FakeSceneRuntime stands in
+ * for the engine; every server message and local interaction has a deterministic,
+ * observable outcome (host state + outbound messages).
+ */
+
+const roomOne: Scene = {
+  version: 1,
+  sceneId: "room-1",
+  entities: [
+    {
+      id: "door",
+      model: "door.glb",
+      transform: { position: [0, 1, -2] },
+      triggers: [
+        { on: "select", actions: [{ type: "loadScene", sceneId: "room-2" }] },
+        {
+          on: "gaze",
+          duration: 1.5,
+          actions: [{ type: "setVisible", target: "door", visible: false }],
+        },
+      ],
+    },
+  ],
+};
+
+const roomTwo: Scene = {
+  version: 1,
+  sceneId: "room-2",
+  entities: [{ id: "box", model: "box.glb", transform: { position: [0, 0, 0] } }],
+};
+
+const catalog: SceneCatalog = { "room-1": roomOne, "room-2": roomTwo };
+
+function make(cat: SceneCatalog = catalog) {
+  const host = new FakeSceneRuntime();
+  return { host, client: new RoomClientLogic("p1", host, cat) };
+}
+
+describe("RoomClientLogic", () => {
+  it("announces presence with a join message", () => {
+    const { client } = make();
+    expect(client.join()).toEqual({ type: "join", playerId: "p1" });
+    expect(client.join([1, 2, 3])).toEqual({ type: "join", playerId: "p1", position: [1, 2, 3] });
+  });
+
+  it("builds the welcomed scene on the host", () => {
+    const { host, client } = make();
+    expect(client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } })).toEqual([]);
+    expect(client.currentSceneId).toBe("room-1");
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("confirms ready for a prepare it has assets for", () => {
+    const { client } = make();
+    expect(client.receive({ type: "prepareScene", scene: "room-2" })).toEqual([
+      { type: "ready", scene: "room-2" },
+    ]);
+  });
+
+  it("withholds ready and records a prepare it lacks assets for", () => {
+    const { client } = make({ "room-1": roomOne }); // no room-2
+    expect(client.receive({ type: "prepareScene", scene: "room-2" })).toEqual([]);
+    expect(client.missingScenes).toEqual(["room-2"]);
+  });
+
+  it("swaps the host world on commit", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    client.receive({ type: "commitScene", scene: "room-2" });
+    expect(client.currentSceneId).toBe("room-2");
+    expect(host.getEntity("box")).toBeDefined();
+    expect(host.getEntity("door")).toBeUndefined();
+  });
+
+  it("does nothing on abort or error", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    expect(client.receive({ type: "abortSwitch", scene: "room-2", reason: "timeout" })).toEqual([]);
+    expect(client.receive({ type: "error", message: "nope" })).toEqual([]);
+    expect(client.currentSceneId).toBe("room-1");
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("routes a local scene-change interaction to the server, not the host", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+
+    const outbound = client.interact({ type: "select", entityId: "door" });
+
+    expect(outbound).toEqual([{ type: "requestSwitch", toScene: "room-2" }]);
+    // The local world has NOT changed — only the server can commit the switch.
+    expect(client.currentSceneId).toBe("room-1");
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("applies a presentational interaction locally with no outbound message", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+
+    const outbound = client.interact({ type: "gaze", entityId: "door", heldSeconds: 2 });
+
+    expect(outbound).toEqual([]);
+    expect(host.getEntity("door")!.visible).toBe(false);
+  });
+
+  it("ignores interactions before a scene is loaded", () => {
+    const { client } = make();
+    expect(client.interact({ type: "select", entityId: "door" })).toEqual([]);
+  });
+
+  it("ignores welcomes for scenes not in the catalog", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "ghost" } });
+    expect(client.currentSceneId).toBeUndefined();
+    expect(client.missingScenes).toEqual(["ghost"]);
+    expect(host.getEntity("door")).toBeUndefined();
+  });
+
+  it("ignores malformed server messages", () => {
+    const { client } = make();
+    expect(client.receive({ type: "nonsense" })).toEqual([]);
+    expect(client.receive("not even an object")).toEqual([]);
+    expect(client.receive({ type: "prepareScene" })).toEqual([]); // missing scene
+  });
+
+  it("seeds the world replica from a welcome snapshot", () => {
+    const { client } = make();
+    client.receive({
+      type: "welcome",
+      snapshot: { currentScene: "room-1", world: { score: 7, flag: true } },
+    });
+    expect(client.worldState).toEqual({ score: 7, flag: true });
+  });
+
+  it("applies a worldSet broadcast to the world replica with no outbound reply", () => {
+    const { client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    expect(client.receive({ type: "worldSet", key: "score", value: 3 })).toEqual([]);
+    expect(client.worldState).toEqual({ score: 3 });
+    client.receive({ type: "worldSet", key: "score", value: 9 });
+    expect(client.worldState.score).toBe(9);
+  });
+
+  it("renders a spawn broadcast into the live scene", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    expect(
+      client.receive({
+        type: "spawn",
+        id: "treasure",
+        model: "treasure.glb",
+        transform: { position: [1, 2, 3] },
+      }),
+    ).toEqual([]);
+    const treasure = host.getEntity("treasure")!;
+    expect(treasure.position).toEqual([1, 2, 3]);
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("removes a despawn broadcast from the live scene", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    client.receive({
+      type: "spawn",
+      id: "treasure",
+      model: "treasure.glb",
+      transform: { position: [0, 0, 0] },
+    });
+    expect(client.receive({ type: "despawn", id: "treasure" })).toEqual([]);
+    expect(host.getEntity("treasure")).toBeUndefined();
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
+  it("replays snapshot entities on a late-join welcome", () => {
+    const { host, client } = make();
+    client.receive({
+      type: "welcome",
+      snapshot: {
+        currentScene: "room-1",
+        entities: [{ id: "relic", model: "relic.glb", transform: { position: [4, 0, 0] } }],
+      },
+    });
+    expect(host.getEntity("door")).toBeDefined();
+    expect(host.getEntity("relic")!.position).toEqual([4, 0, 0]);
+  });
+
+  it("does not replay snapshot entities when the welcomed scene is missing", () => {
+    const { host, client } = make();
+    client.receive({
+      type: "welcome",
+      snapshot: {
+        currentScene: "ghost",
+        entities: [{ id: "relic", model: "relic.glb", transform: { position: [0, 0, 0] } }],
+      },
+    });
+    expect(client.missingScenes).toEqual(["ghost"]);
+    expect(host.getEntity("relic")).toBeUndefined();
+  });
+
+  it("runs a script's presentational commands on the host with no outbound", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    const outbound = client.dispatchScript({
+      commands: [{ kind: "command", op: "setVisible", target: "door", visible: false }],
+      intents: [],
+    });
+    expect(outbound).toEqual([]);
+    expect(host.getEntity("door")!.visible).toBe(false);
+  });
+
+  it("ships a script's authoritative intents to the server, never applying them locally", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+
+    // A whole sandbox-eval's worth of primitives, routed under one quota — the
+    // real seam: untrusted calls → runSandbox → client send path.
+    const result = runSandbox(
+      [
+        { op: "setVisible", target: "door", visible: false }, // presentational → local
+        { op: "worldSet", key: "score", value: 5 }, // authoritative → intent
+        { op: "spawn", id: "treasure", model: "t.glb", transform: { position: [1, 2, 3] } },
+        { op: "despawn", id: "treasure" },
+      ],
+      { maxCalls: 10 },
+    );
+
+    const outbound = client.dispatchScript(result);
+
+    // The presentational command ran locally on the host...
+    expect(host.getEntity("door")!.visible).toBe(false);
+    // ...while the host saw NO authoritative mutation (spawn/despawn go via server).
+    expect(host.getEntity("treasure")).toBeUndefined();
+    // The authoritative primitives are shipped as intents, in call order.
+    expect(outbound).toEqual([
+      { type: "intent", primitive: { op: "worldSet", key: "score", value: 5 } },
+      {
+        type: "intent",
+        primitive: { op: "spawn", id: "treasure", model: "t.glb", transform: { position: [1, 2, 3] } },
+      },
+      { type: "intent", primitive: { op: "despawn", id: "treasure" } },
+    ]);
+  });
+
+  it("ships a loadScene intent without switching the local scene", () => {
+    const { client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    const outbound = client.dispatchScript({
+      commands: [],
+      intents: [{ kind: "intent", op: "loadScene", sceneId: "room-2" }],
+    });
+    expect(outbound).toEqual([{ type: "intent", primitive: { op: "loadScene", sceneId: "room-2" } }]);
+    // Authoritative: the server runs the all-ready handshake, so we stay put.
+    expect(client.currentSceneId).toBe("room-1");
+  });
+
+  it("dispatches an empty script routing as a no-op", () => {
+    const { client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    expect(client.dispatchScript({ commands: [], intents: [] })).toEqual([]);
+  });
+});

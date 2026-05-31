@@ -1,0 +1,82 @@
+import { RoomClientLogic } from "../src/client/room-client-logic.js";
+import type { SceneCatalog } from "../src/client/room-client-logic.js";
+import type { XrSceneHost } from "../src/runtime/fake-scene-runtime.js";
+import type { Vec3 } from "../src/scene-schema/scene-schema.js";
+import type { RuntimeEvent } from "../src/interpreter/interpret.js";
+
+/**
+ * Browser counterpart to `WebSocketRoomClient` (the `ws` transport). Same thin
+ * job — connect, send the join on open, parse inbound JSON into the pure
+ * `RoomClientLogic`, push its outbound messages back out — but over the
+ * browser-native `WebSocket` instead of the Node `ws` package, so it can ship in
+ * the bundle. All decisions stay in the headless logic; this is just plumbing,
+ * exercised by the in-browser smoke test rather than a unit test (same status as
+ * the `ws` transport on the server side).
+ */
+export class BrowserRoomClient {
+  private readonly ws: WebSocket;
+  private readonly logic: RoomClientLogic;
+  private changed: (() => void) | undefined;
+
+  /** Resolves once connected and the join has been sent. */
+  readonly ready: Promise<void>;
+
+  constructor(
+    url: string,
+    playerId: string,
+    host: XrSceneHost,
+    catalog: SceneCatalog,
+    position?: Vec3,
+  ) {
+    this.logic = new RoomClientLogic(playerId, host, catalog);
+    this.ws = new WebSocket(url);
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener(
+        "open",
+        () => {
+          this.send(this.logic.join(position));
+          resolve();
+        },
+        { once: true },
+      );
+      this.ws.addEventListener("error", () => reject(new Error("websocket error")), { once: true });
+    });
+    this.ws.addEventListener("message", (ev) => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      for (const out of this.logic.receive(parsed)) this.send(out);
+      this.changed?.();
+    });
+  }
+
+  /** Called after each applied server message — lets the page refresh its HUD. */
+  set onUpdate(callback: () => void) {
+    this.changed = callback;
+  }
+
+  /** Raise a local interaction; any authoritative intent is sent to the server. */
+  interact(event: RuntimeEvent): void {
+    for (const out of this.logic.interact(event)) this.send(out);
+    this.changed?.();
+  }
+
+  get currentSceneId(): string | undefined {
+    return this.logic.currentSceneId;
+  }
+
+  get missingScenes(): readonly string[] {
+    return this.logic.missingScenes;
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+
+  private send(message: unknown): void {
+    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(message));
+  }
+}

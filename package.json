@@ -1,0 +1,37 @@
+{
+  "name": "webxr-scene-editor",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "WebXR 多人 AI 場景編輯器平台 — monorepo root (Phase 0/1 scaffolding)",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:browser": "vitest run --config vitest.browser.config.ts",
+    "coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run typecheck && npm run test && npm run test:browser",
+    "dev:web": "vite web --port 5191 --strictPort",
+    "dev:server": "vite-node web/dev-server.ts",
+    "gen:models": "node web/gen-models.mjs"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1",
+    "@vitest/browser": "^2.1.9",
+    "@vitest/coverage-v8": "^2.1.8",
+    "iwer": "^2.2.1",
+    "playwright": "^1.60.0",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.21",
+    "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^7.54.3",
+    "@babylonjs/loaders": "^7.54.3",
+    "ws": "^8.21.0",
+    "zod": "^3.24.1"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true
+  }
+}

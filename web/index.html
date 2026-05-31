@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebXR Scene Room — Phase 0</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { height: 100%; overflow: hidden; background: #0b0f17; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e6edf3; }
+      #xr { width: 100vw; height: 100vh; display: block; touch-action: none; }
+      #hud {
+        position: fixed; top: 12px; left: 12px; padding: 12px 14px;
+        background: rgba(13, 17, 23, 0.82); border: 1px solid #30363d; border-radius: 10px;
+        backdrop-filter: blur(6px); min-width: 240px; font-size: 13px; line-height: 1.7;
+      }
+      #hud h1 { font-size: 13px; font-weight: 600; margin-bottom: 6px; color: #58a6ff; }
+      .row { display: flex; justify-content: space-between; gap: 16px; }
+      .k { color: #8b949e; }
+      .v { color: #e6edf3; }
+      #status[data-state="ok"] { color: #3fb950; }
+      #status[data-state="err"] { color: #f85149; }
+      .btns { margin-top: 10px; display: flex; gap: 8px; }
+      button {
+        flex: 1; padding: 7px 10px; font: inherit; font-size: 12px; cursor: pointer;
+        color: #e6edf3; background: #21262d; border: 1px solid #30363d; border-radius: 7px;
+      }
+      button:hover:not(:disabled) { background: #30363d; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+    </style>
+  </head>
+  <body>
+    <canvas id="xr"></canvas>
+    <div id="hud">
+      <h1>WebXR Scene Room · Phase 0</h1>
+      <div class="row"><span class="k">status</span><span class="v" id="status" data-state="">connecting…</span></div>
+      <div class="row"><span class="k">player</span><span class="v" id="player">—</span></div>
+      <div class="row"><span class="k">scene</span><span class="v" id="scene">—</span></div>
+      <div class="row"><span class="k">gaze</span><span class="v" id="gaze">—</span></div>
+      <div class="row"><span class="k">missing</span><span class="v" id="missing">none</span></div>
+      <div class="btns">
+        <button id="select">Select door</button>
+        <button id="vr" disabled>VR…</button>
+      </div>
+    </div>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

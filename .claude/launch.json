@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web",
+      "runtimeExecutable": "node_modules/.bin/vite",
+      "runtimeArgs": ["web", "--port", "5191", "--strictPort"],
+      "port": 5191
+    }
+  ]
+}
