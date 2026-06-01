@@ -3,6 +3,7 @@ import {
   initialRoomSession,
   addPlayer,
   removePlayer,
+  movePlayer,
   switchScene,
   setWorld,
   spawnEntity,
@@ -84,6 +85,56 @@ describe("removePlayer", () => {
   it("is a no-op (same ref) when the player is absent", () => {
     const r1 = initialRoomSession("r", "lobby");
     expect(removePlayer(r1, "ghost")).toBe(r1);
+  });
+});
+
+describe("movePlayer — FR-X4 position sync", () => {
+  it("moves an existing player and bumps the revision", () => {
+    const r1 = addPlayer(initialRoomSession("r", "lobby"), {
+      id: "p1",
+      position: at(0, 0, 0),
+    });
+    const r2 = movePlayer(r1, "p1", at(3, 1, -2));
+    expect(r2.players.p1).toEqual({ id: "p1", position: [3, 1, -2] });
+    expect(r2.revision).toBe(2);
+  });
+
+  it("never creates an absent player (no-op same ref, no phantom ghost)", () => {
+    const r1 = addPlayer(initialRoomSession("r", "lobby"), {
+      id: "p1",
+      position: at(0, 0, 0),
+    });
+    const r2 = movePlayer(r1, "ghost", at(9, 9, 9));
+    expect(r2).toBe(r1);
+    expect(r2.players.ghost).toBeUndefined();
+  });
+
+  it("is a no-op (same ref) when the position is unchanged", () => {
+    const r1 = addPlayer(initialRoomSession("r", "lobby"), {
+      id: "p1",
+      position: at(2, 3, 4),
+    });
+    const r2 = movePlayer(r1, "p1", at(2, 3, 4));
+    expect(r2).toBe(r1);
+    expect(r2.revision).toBe(1);
+  });
+
+  it("deep-copies the incoming position (snapshot never aliases the caller's array)", () => {
+    const r1 = addPlayer(initialRoomSession("r", "lobby"), {
+      id: "p1",
+      position: at(0, 0, 0),
+    });
+    const pos: V = [1, 2, 3];
+    const r2 = movePlayer(r1, "p1", pos);
+    pos[0] = -99; // mutate the caller's array after the move
+    expect(r2.players.p1!.position).toEqual([1, 2, 3]);
+  });
+
+  it("leaves other players untouched", () => {
+    let r = addPlayer(initialRoomSession("r", "lobby"), { id: "p1", position: at(0, 0, 0) });
+    r = addPlayer(r, { id: "p2", position: at(5, 0, 0) });
+    const moved = movePlayer(r, "p1", at(1, 1, 1));
+    expect(moved.players.p2).toEqual({ id: "p2", position: [5, 0, 0] });
   });
 });
 

@@ -99,6 +99,17 @@ export class WebSocketRoomServer {
   private route(socket: WebSocket, msg: ClientMessage): void {
     switch (msg.type) {
       case "join": {
+        // One socket = one identity for its lifetime. Reject a second join on an
+        // already-bound socket: silently rebinding it to a different playerId would
+        // leave the old playerId a ghost in the room (broadcasts iterate
+        // `playerToSocket.values()`, so this socket would receive each one twice,
+        // and onClose only tears down the latest id — the ghost never leaves). A
+        // genuine reconnect arrives on a FRESH socket (no mapping yet), so this
+        // never blocks it — only a malformed double-join on one live socket.
+        if (this.socketToPlayer.has(socket)) {
+          this.dispatch(socket, { type: "error", message: "already joined" });
+          return;
+        }
         // Reconnect / duplicate for the same playerId: a previous socket may
         // still be mapped (its `close` not yet fired, or a genuine reconnect on a
         // fresh socket). Evict that stale socket BEFORE installing the new one so
@@ -150,6 +161,15 @@ export class WebSocketRoomServer {
           return;
         }
         this.apply(this.logic.handleIntent(msg.primitive, Date.now()));
+        return;
+      }
+      case "move": {
+        const playerId = this.socketToPlayer.get(socket);
+        if (playerId === undefined) {
+          this.dispatch(socket, { type: "error", message: "join before move" });
+          return;
+        }
+        this.apply(this.logic.handleMove(playerId, msg.position));
         return;
       }
     }

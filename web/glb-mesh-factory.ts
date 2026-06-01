@@ -1,10 +1,96 @@
-import { SceneLoader, Mesh } from "@babylonjs/core";
+import {
+  SceneLoader,
+  Mesh,
+  DracoCompression,
+  KhronosTextureContainer2,
+  MeshoptCompression,
+} from "@babylonjs/core";
 import type { Scene as BabylonScene, AbstractMesh } from "@babylonjs/core";
 // Side-effect import: registers the glTF/glb loader plugin with SceneLoader.
 import "@babylonjs/loaders/glTF";
 import type { AssetLoader } from "../src/assets/asset-loader.js";
 import type { ResolvedAsset } from "../src/assets/asset-pipeline.js";
 import type { EntityMeshFactory } from "../src/runtime/babylon-scene-runtime.js";
+
+export interface GlbDecoderOptions {
+  /**
+   * Base URL of the self-hosted Draco decoder files (default "/draco"). The
+   * version-matched wrapper JS + wasm + JS fallback that gen-compressed.mjs copies
+   * out of @babylonjs/core into web/draco/ are served by Vite at /draco/*.
+   */
+  dracoBaseUrl?: string;
+  /**
+   * URL of the KTX2 decoder JS module. Defaults to Babylon's CDN-hosted
+   * `babylon.ktx2Decoder.js` — unlike Draco, it isn't bundled in @babylonjs/core,
+   * so it can't be fully self-hosted from the npm package. Override to point at a
+   * self-hosted copy once one is vendored.
+   */
+  ktx2DecoderUrl?: string;
+  /**
+   * URL of the meshopt decoder JS module. Defaults to Babylon's CDN-hosted
+   * `meshopt_decoder.js` — like KTX2 (and unlike Draco) it isn't bundled in
+   * @babylonjs/core, so it can't be fully self-hosted from the npm package yet.
+   * Override to point at a self-hosted copy (e.g. vendored from `meshoptimizer`)
+   * once one is in place.
+   */
+  meshoptDecoderUrl?: string;
+}
+
+/**
+ * Wire the glb runtime decoders, the adapter half that *consumes* the
+ * device-capability-aware variant selection brain (`src/assets/asset-variants.ts`
+ * + `web/asset-capabilities.ts`): the brain picks the smallest encoding this
+ * device can decode, and this points Babylon at the decoders that make that
+ * decode real. Call once at startup, before any glb is parsed.
+ *
+ * **Draco** (exercised). Points `DracoCompression.Configuration` at the
+ * self-hosted, version-matched decoder under {@link GlbDecoderOptions.dracoBaseUrl}
+ * — fully offline, no CDN, no wrapper/wasm skew. This is the path the demo's
+ * high-poly relic actually takes: its draco variant (`requires: ["draco"]`, ~12%
+ * of raw) is chosen on any device whose detected capabilities include `draco`.
+ *
+ * **meshopt** (exercised). The OTHER geometry codec — the meshopt counterpart to
+ * Draco. The glTF loader auto-decodes `EXT_meshopt_compression` via Babylon's
+ * `MeshoptCompression.Default`, so the CDN-first path needs no wiring here at all
+ * (just the side-effect loader import above) — exactly like KTX2. This is the path
+ * the demo's high-poly idol torus takes: its meshopt variant (`requires:
+ * ["meshopt"]`, ~19% of raw) is chosen on any device whose detected capabilities
+ * include `meshopt` (WebAssembly present — its decoder is pure WASM like Draco).
+ * Its decoder URL is overridable here ({@link GlbDecoderOptions.meshoptDecoderUrl})
+ * for the same eventual self-hosting step as KTX2; by default it stays at the CDN.
+ *
+ * **KTX2/Basis** (exercised). The KTX2 container loader is registered with the
+ * glTF loader (the side-effect import above) and its decoder module URL is
+ * configurable here; by default it stays at Babylon's CDN. This is the path the
+ * demo's textured mural takes: its ktx2 variant (`requires: ["ktx2"]`, ~6% of raw,
+ * texture supercompressed to KTX2/ETC1S by the offline `basisu` encoder) is chosen
+ * on any device whose detected capabilities include `ktx2`, and Babylon transcodes
+ * it to a GPU-compressed texture. Self-hosting the KTX2/meshopt decoders (vendoring
+ * `@babylonjs/ktx2decoder` / `meshoptimizer`'s `meshopt_decoder.js` and pointing
+ * the URL options at them) is the remaining step to take them fully offline like
+ * Draco.
+ */
+export function configureGlbDecoders(options: GlbDecoderOptions = {}): void {
+  const dracoBase = options.dracoBaseUrl ?? "/draco";
+  DracoCompression.Configuration = {
+    decoder: {
+      wasmUrl: `${dracoBase}/draco_wasm_wrapper_gltf.js`,
+      wasmBinaryUrl: `${dracoBase}/draco_decoder_gltf.wasm`,
+      fallbackUrl: `${dracoBase}/draco_decoder_gltf.js`,
+    },
+  };
+  if (options.ktx2DecoderUrl !== undefined) {
+    KhronosTextureContainer2.URLConfig = {
+      ...KhronosTextureContainer2.URLConfig,
+      jsDecoderModule: options.ktx2DecoderUrl,
+    };
+  }
+  if (options.meshoptDecoderUrl !== undefined) {
+    MeshoptCompression.Configuration = {
+      decoder: { url: options.meshoptDecoderUrl },
+    };
+  }
+}
 
 /**
  * The on-device, genuinely-headless-untestable last mile of the asset pipeline:

@@ -165,10 +165,13 @@ describe("RoomServerLogic", () => {
     logic.handleRequestSwitch("room-2", 0);
     logic.handleReady("p1", "room-2");
 
-    // p2 never got ready, then drops — the switch should now commit.
+    // p2 never got ready, then drops — the switch should now commit. The
+    // presence-removal (playerLeft) is broadcast first (cause), then the
+    // now-unblocked commit (effect).
     const directives = logic.handleLeave("p2");
 
     expect(directives).toEqual([
+      { kind: "broadcast", message: { type: "playerLeft", playerId: "p2" } },
       { kind: "broadcast", message: { type: "commitScene", scene: "room-2" } },
     ]);
     expect(logic.currentScene).toBe("room-2");
@@ -242,6 +245,17 @@ describe("RoomServerLogic", () => {
     expect(ClientMessageSchema.safeParse({ type: "ready", scene: "room-2" }).success).toBe(true);
     expect(ClientMessageSchema.safeParse({ type: "cannotPrepare", scene: "room-2" }).success).toBe(true);
     expect(ClientMessageSchema.safeParse({ type: "requestSwitch", toScene: "x" }).success).toBe(true);
+    // A move carries ONLY a finite Vec3 position — the playerId comes from the
+    // socket binding, never the wire.
+    expect(ClientMessageSchema.safeParse({ type: "move", position: [1, 2, 3] }).success).toBe(true);
+    expect(ClientMessageSchema.safeParse({ type: "move" }).success).toBe(false);
+    expect(ClientMessageSchema.safeParse({ type: "move", position: [1, 2] }).success).toBe(false);
+    expect(
+      ClientMessageSchema.safeParse({ type: "move", position: [1, 2, Infinity] }).success,
+    ).toBe(false);
+    // A move must not smuggle in a playerId — discriminatedUnion ignores extras,
+    // but the position is the only payload the brain reads.
+    expect(ClientMessageSchema.safeParse({ type: "move", position: [0, 0, 0] }).success).toBe(true);
     expect(
       ClientMessageSchema.safeParse({
         type: "intent",
@@ -259,6 +273,77 @@ describe("RoomServerLogic", () => {
       ClientMessageSchema.safeParse({ type: "intent", primitive: { op: "evalJs" } }).success,
     ).toBe(false);
     expect(ClientMessageSchema.safeParse({ type: "intent" }).success).toBe(false);
+  });
+});
+
+describe("RoomServerLogic.handleMove — FR-X4 player position sync", () => {
+  const make = (scene = "room-1") => new RoomServerLogic("room", scene);
+
+  it("applies a move and broadcasts playerMoved to the room", () => {
+    const logic = make();
+    logic.handleJoin("p1", [0, 0, 0]);
+    expect(logic.handleMove("p1", [3, 1, -2])).toEqual([
+      { kind: "broadcast", message: { type: "playerMoved", playerId: "p1", position: [3, 1, -2] } },
+    ]);
+  });
+
+  it("reflects the latest pose in a late-joiner's welcome snapshot", () => {
+    const logic = make();
+    logic.handleJoin("p1", [0, 0, 0]);
+    logic.handleMove("p1", [5, 0, 7]);
+    const welcome = logic.handleJoin("late")[0];
+    expect(welcome).toMatchObject({
+      message: { snapshot: { players: expect.arrayContaining([{ id: "p1", position: [5, 0, 7] }]) } },
+    });
+  });
+
+  it("is a no-op for a player that never joined (no phantom ghost broadcast)", () => {
+    const logic = make();
+    expect(logic.handleMove("ghost", [1, 1, 1])).toEqual([]);
+    // The ghost must not appear in a later snapshot.
+    const welcome = logic.handleJoin("p1")[0];
+    expect(welcome).toMatchObject({ message: { snapshot: { players: [{ id: "p1", position: [0, 0, 0] }] } } });
+  });
+
+  it("does not broadcast a move that doesn't change the position (no-op)", () => {
+    const logic = make();
+    logic.handleJoin("p1", [2, 3, 4]);
+    expect(logic.handleMove("p1", [2, 3, 4])).toEqual([]);
+  });
+
+  it("stops broadcasting a player's moves once they leave", () => {
+    const logic = make();
+    logic.handleJoin("p1", [0, 0, 0]);
+    logic.handleLeave("p1");
+    expect(logic.handleMove("p1", [9, 9, 9])).toEqual([]);
+  });
+});
+
+describe("RoomServerLogic.handleLeave — FR-X4 presence removal", () => {
+  const make = (scene = "room-1") => new RoomServerLogic("room", scene);
+
+  it("broadcasts playerLeft when a present player disconnects", () => {
+    const logic = make();
+    logic.handleJoin("p1");
+    logic.handleJoin("p2");
+    // No in-flight switch, so the only consequence is the presence-removal broadcast.
+    expect(logic.handleLeave("p2")).toEqual([
+      { kind: "broadcast", message: { type: "playerLeft", playerId: "p2" } },
+    ]);
+    // p2 is gone from a later snapshot; p1 remains.
+    const welcome = logic.handleJoin("late")[0];
+    expect(welcome).toMatchObject({
+      message: { snapshot: { players: expect.arrayContaining([{ id: "p1", position: [0, 0, 0] }]) } },
+    });
+  });
+
+  it("emits no playerLeft for a player that was never present (stale-close no-op)", () => {
+    const logic = make();
+    logic.handleJoin("p1");
+    // A stale socket's late close for someone who isn't in the session (e.g. a
+    // reconnected player whose old socket FINs) must not conjure a phantom leave
+    // that would evict the live player's avatar from everyone's view.
+    expect(logic.handleLeave("ghost")).toEqual([]);
   });
 });
 

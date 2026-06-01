@@ -73,6 +73,25 @@ describe("AssetEntrySchema", () => {
   it("rejects an empty integrity hash", () => {
     expect(AssetEntrySchema.safeParse({ url: "u", integrity: "" }).success).toBe(false);
   });
+
+  it("accepts an entry declaring compressed variants", () => {
+    expect(
+      AssetEntrySchema.safeParse({
+        url: "https://cdn/x.glb",
+        bytes: 4096,
+        variants: [{ url: "https://cdn/x.draco.glb", requires: ["draco"], bytes: 1200 }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects a variant requiring an unknown capability", () => {
+    expect(
+      AssetEntrySchema.safeParse({
+        url: "https://cdn/x.glb",
+        variants: [{ url: "https://cdn/x.gz.glb", requires: ["gzip"] }],
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe("AssetManifestSchema", () => {
@@ -295,5 +314,106 @@ describe("planPrefetch", () => {
     // on screen, so only floor + relic are prefetched (no duplicated pair).
     expect(plan.prefetch.map((a) => a.model)).toEqual(["floor.glb", "relic.glb"]);
     expect(plan.unknownScenes).toEqual([]);
+  });
+});
+
+describe("capability-aware variant resolution", () => {
+  /** floor declares a Draco variant + a Draco+KTX2 variant; raw url is the fallback. */
+  const variantManifest: AssetManifest = {
+    "floor.glb": {
+      url: "https://cdn/floor.glb",
+      bytes: 1024,
+      integrity: "sha256-raw",
+      variants: [
+        {
+          url: "https://cdn/floor.draco.glb",
+          requires: ["draco"],
+          bytes: 400,
+          integrity: "sha256-draco",
+        },
+        {
+          url: "https://cdn/floor.draco.ktx2.glb",
+          requires: ["draco", "ktx2"],
+          bytes: 220,
+          integrity: "sha256-draco-ktx2",
+        },
+      ],
+    },
+    "door.glb": { url: "https://cdn/door.glb", bytes: 2048 },
+    "relic.glb": {
+      url: "https://cdn/relic.glb",
+      variants: [{ url: "https://cdn/relic.draco.glb", requires: ["draco"], bytes: 64 }],
+    },
+  };
+
+  it("resolves the raw url when no capabilities are supplied (pre-compression behaviour)", () => {
+    const { assets } = resolveSceneAssets(roomOne, variantManifest);
+    const floor = assets.find((a) => a.model === "floor.glb");
+    expect(floor).toEqual({
+      model: "floor.glb",
+      url: "https://cdn/floor.glb",
+      bytes: 1024,
+      integrity: "sha256-raw",
+    });
+  });
+
+  it("never carries `variants` through onto a resolved asset", () => {
+    const { assets } = resolveSceneAssets(roomOne, variantManifest, ["draco"]);
+    const floor = assets.find((a) => a.model === "floor.glb");
+    expect(floor).not.toHaveProperty("variants");
+  });
+
+  it("picks the smallest variant the device can decode", () => {
+    const { assets } = resolveSceneAssets(roomOne, variantManifest, ["draco", "ktx2"]);
+    const floor = assets.find((a) => a.model === "floor.glb");
+    // Both decoders → the 220-byte draco+ktx2 variant wins on size.
+    expect(floor).toEqual({
+      model: "floor.glb",
+      url: "https://cdn/floor.draco.ktx2.glb",
+      bytes: 220,
+      integrity: "sha256-draco-ktx2",
+    });
+  });
+
+  it("falls back past a variant whose decoder the device lacks", () => {
+    const { assets } = resolveSceneAssets(roomOne, variantManifest, ["draco"]);
+    const floor = assets.find((a) => a.model === "floor.glb");
+    // draco only → the draco+ktx2 variant is ineligible, the 400-byte draco wins.
+    expect(floor?.url).toBe("https://cdn/floor.draco.glb");
+    expect(floor?.bytes).toBe(400);
+  });
+
+  it("falls back to the raw url when the device can decode no compressed variant", () => {
+    const { assets } = resolveSceneAssets(roomOne, variantManifest, ["meshopt"]);
+    const floor = assets.find((a) => a.model === "floor.glb");
+    expect(floor?.url).toBe("https://cdn/floor.glb");
+  });
+
+  it("uses the raw url for an entry that declares no variants, even with capabilities", () => {
+    const { assets } = resolveSceneAssets(roomOne, variantManifest, ["draco"]);
+    const door = assets.find((a) => a.model === "door.glb");
+    expect(door).toEqual({ model: "door.glb", url: "https://cdn/door.glb", bytes: 2048 });
+  });
+
+  it("threads capabilities through planPrefetch so warm bytes match the switch-time load", () => {
+    const catalog: Record<string, Scene> = { "room-1": roomOne, "room-2": roomTwo };
+    const plan = planPrefetch({
+      current: roomOne,
+      catalog,
+      manifest: variantManifest,
+      capabilities: ["draco"],
+    });
+    // room-1 reaches room-2 → relic is the only new model; its draco variant is chosen.
+    const relic = plan.prefetch.find((a) => a.model === "relic.glb");
+    expect(relic?.url).toBe("https://cdn/relic.draco.glb");
+    expect(relic?.bytes).toBe(64);
+  });
+
+  it("planPrefetch without capabilities keeps the raw url (backward compatible)", () => {
+    const catalog: Record<string, Scene> = { "room-1": roomOne, "room-2": roomTwo };
+    const plan = planPrefetch({ current: roomOne, catalog, manifest: variantManifest });
+    const relic = plan.prefetch.find((a) => a.model === "relic.glb");
+    expect(relic?.url).toBe("https://cdn/relic.glb");
+    expect(relic).not.toHaveProperty("bytes");
   });
 });

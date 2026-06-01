@@ -5,6 +5,7 @@ import {
   initialRoomSession,
   addPlayer,
   removePlayer,
+  movePlayer,
   switchScene,
   setWorld,
   spawnEntity,
@@ -55,6 +56,12 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   // waiting out the full deadline — the inverse signal of `ready`.
   z.object({ type: z.literal("cannotPrepare"), scene: z.string().min(1) }),
   z.object({ type: z.literal("requestSwitch"), toScene: z.string().min(1) }),
+  // A player reports their new pose (FR-X4 玩家位置即時同步). Carries only the
+  // position — the playerId comes from the socket↔player binding in the transport,
+  // exactly like `ready`/`cannotPrepare`/`requestSwitch`/`intent` (only `join`
+  // carries an explicit playerId). The server is authoritative: it applies the
+  // move to its session and re-broadcasts it as `playerMoved` to the room.
+  z.object({ type: z.literal("move"), position: Vec3Schema }),
   // A Layer 2 sandbox-eval emitted an authoritative primitive; the server (not
   // the client) arbitrates it. The primitive is re-validated against the SAME
   // whitelist the sandbox used — an untrusted client cannot widen the vocabulary.
@@ -91,6 +98,21 @@ export type ServerMessage =
   | { type: "worldSet"; key: string; value: WorldValue }
   | { type: "spawn"; id: string; model: string; transform: Transform }
   | { type: "despawn"; id: string }
+  // A player's authoritative pose update (FR-X4), re-broadcast to the room so
+  // everyone can render the remote avatar. Throttled (non-per-frame) over WS; a
+  // higher-frequency channel (WebRTC DataChannel) is a LATER upgrade (spec §3.2).
+  | { type: "playerMoved"; playerId: string; position: Vec3 }
+  // A player left the room (FR-X4 presence sync): the inverse of a player
+  // appearing in a welcome snapshot / playerMoved. Broadcast so everyone drops
+  // the remote avatar. Emitted ONLY when the player was actually present — a
+  // stale-socket close after a reconnect removes nobody, so it stays silent and
+  // never evicts the freshly-reconnected player's avatar from anyone's view.
+  | { type: "playerLeft"; playerId: string }
+  // A multi-room join was refused because the room is at its player cap (§5.1).
+  // Like `roomPhase`, this is a `RoomRegistry`-owned refusal: single-room
+  // `RoomServerLogic` never emits it (it has no membership cap), but it rides the
+  // same outbound contract, so the type lives here with the rest of it.
+  | { type: "roomFull"; room: string; capacity: number }
   | { type: "error"; message: string };
 
 /**
@@ -207,6 +229,26 @@ export class RoomServerLogic {
   }
 
   /**
+   * A player reports a new pose (FR-X4 玩家位置即時同步). The server is authoritative:
+   * it applies the move to its session — which only touches an EXISTING player, so
+   * a move racing ahead of (or trailing) the player's presence is a no-op and
+   * never conjures a ghost — and broadcasts `playerMoved` to the whole room
+   * (including the originator; the client ignores its own echo). A move that
+   * doesn't change the position is a no-op: no session bump, no broadcast, so an
+   * idle client re-sending its pose generates no traffic. Broadcasting (not
+   * targeted-exclude) keeps it uniform with worldSet/spawn/despawn and lets a
+   * late-joiner's welcome snapshot carry every player's live pose.
+   */
+  handleMove(playerId: string, position: Vec3): Directive[] {
+    const next = movePlayer(this.session, playerId, position);
+    if (next === this.session) return [];
+    this.session = next;
+    return [
+      { kind: "broadcast", message: { type: "playerMoved", playerId, position } },
+    ];
+  }
+
+  /**
    * Arbitrate a Layer 2 authoritative intent (§3.2.1). The server is the only
    * place an untrusted script's authoritative primitive becomes real state:
    *
@@ -288,10 +330,29 @@ export class RoomServerLogic {
     );
   }
 
-  /** A player disconnects: drop presence and stop letting them block a switch. */
+  /**
+   * A player disconnects: drop presence, broadcast `playerLeft` so everyone
+   * removes their remote avatar (FR-X4 presence sync), and stop letting them
+   * block a switch. The broadcast fires ONLY when the player was actually
+   * present — `removePlayer` is a no-op (same ref) for an absent player, so a
+   * stale-socket close after a reconnect (where the live socket keeps the
+   * player) emits no phantom leave. We always still dispatch `playerLeft` to the
+   * coordinator so a departing straggler can't keep blocking an in-flight
+   * switch. Order: presence-removal first (the cause), then any handshake
+   * consequence the departure unblocks (the effect, e.g. a now-unblocked commit).
+   */
   handleLeave(playerId: string): Directive[] {
-    this.session = removePlayer(this.session, playerId);
-    return this.toDirectives(this.coordinator.dispatch({ type: "playerLeft", playerId }));
+    const next = removePlayer(this.session, playerId);
+    const removed = next !== this.session;
+    this.session = next;
+    const directives: Directive[] = [];
+    if (removed) {
+      directives.push({ kind: "broadcast", message: { type: "playerLeft", playerId } });
+    }
+    directives.push(
+      ...this.toDirectives(this.coordinator.dispatch({ type: "playerLeft", playerId })),
+    );
+    return directives;
   }
 
   /** The armed deadline fired: abort the switch if the room isn't all-ready. */

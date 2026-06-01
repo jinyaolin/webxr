@@ -1,5 +1,7 @@
 import { z } from "zod";
 import type { Scene } from "../scene-schema/scene-schema.js";
+import { AssetVariantSchema, selectVariant } from "./asset-variants.js";
+import type { AssetCapability, AssetVariant } from "./asset-variants.js";
 
 /**
  * Asset pipeline — the headless planning half of "real glb delivery" (FR-AS*,
@@ -17,12 +19,26 @@ import type { Scene } from "../scene-schema/scene-schema.js";
  */
 
 export const AssetEntrySchema = z.object({
-  /** Where the model's glb (and its textures) is fetched from — a CDN URL. */
+  /**
+   * Where the model's glb (and its textures) is fetched from — a CDN URL. This is
+   * also the **raw, universally-loadable fallback**: it needs no decoder, so it
+   * resolves even when the device supports no compression and even when `variants`
+   * (below) lists encodings this device can't decode.
+   */
   url: z.string().min(1),
   /** Compressed download size in bytes, when known (informs prefetch/budgets). */
   bytes: z.number().int().nonnegative().optional(),
   /** Subresource-integrity hash (e.g. "sha256-…") for content-addressed caching. */
   integrity: z.string().min(1).optional(),
+  /**
+   * Compressed encodings of this model (Draco/meshopt geometry, KTX2/Basis
+   * textures), each declaring the decoders it `requires`. When a device's
+   * `capabilities` are supplied to {@link resolveSceneAssets}/{@link planPrefetch},
+   * the smallest variant the device can decode is chosen; the flat `url`/`bytes`/
+   * `integrity` above are folded in as the always-loadable raw fallback. Omitted
+   * (or no capabilities supplied) = raw only — the exact pre-compression behaviour.
+   */
+  variants: z.array(AssetVariantSchema).optional(),
 });
 
 /** Model id (as referenced by `entity.model`) -> where/how to fetch it. */
@@ -31,10 +47,65 @@ export const AssetManifestSchema = z.record(z.string(), AssetEntrySchema);
 export type AssetEntry = z.infer<typeof AssetEntrySchema>;
 export type AssetManifest = z.infer<typeof AssetManifestSchema>;
 
-/** A manifest entry paired with the model id it resolves. */
-export interface ResolvedAsset extends AssetEntry {
+/**
+ * A concrete asset to fetch: the model id plus the URL/bytes/integrity of the
+ * *chosen* encoding. Deliberately a flat shape rather than `extends AssetEntry` —
+ * once a variant is selected the alternatives are spent, so a `ResolvedAsset`
+ * never carries `variants` (the byte-fetching adapter downstream only ever needs
+ * one URL).
+ */
+export interface ResolvedAsset {
   /** The model id referenced by `entity.model`. */
   model: string;
+  /** The CDN URL of the chosen encoding (raw or compressed). */
+  url: string;
+  /** The chosen encoding's download size in bytes, when known. */
+  bytes?: number;
+  /** The chosen encoding's subresource-integrity hash, when present. */
+  integrity?: string;
+}
+
+/**
+ * Build a {@link ResolvedAsset}, including the optional fields only when present —
+ * `exactOptionalPropertyTypes` forbids assigning `undefined` to an optional, so we
+ * add `bytes`/`integrity` conditionally rather than spreading.
+ */
+function toResolvedAsset(
+  model: string,
+  picked: { url: string; bytes?: number | undefined; integrity?: string | undefined },
+): ResolvedAsset {
+  const resolved: ResolvedAsset = { model, url: picked.url };
+  if (picked.bytes !== undefined) resolved.bytes = picked.bytes;
+  if (picked.integrity !== undefined) resolved.integrity = picked.integrity;
+  return resolved;
+}
+
+/**
+ * Resolve one manifest entry to the concrete asset to fetch. With no device
+ * capabilities (or no declared `variants`) this is the flat raw entry — byte-for-
+ * byte the pre-compression behaviour. With capabilities, the entry's compressed
+ * variants *plus* the implicit raw fallback (the flat `url`/`bytes`/`integrity`,
+ * which requires no decoder) are ranked by {@link selectVariant}, so the device
+ * gets the smallest encoding it can actually decode — falling back to raw when it
+ * can decode none of the compressed ones.
+ */
+function resolveEntry(
+  model: string,
+  entry: AssetEntry,
+  capabilities: ReadonlySet<AssetCapability> | undefined,
+): ResolvedAsset {
+  if (
+    capabilities === undefined ||
+    entry.variants === undefined ||
+    entry.variants.length === 0
+  ) {
+    return toResolvedAsset(model, entry);
+  }
+  const raw: AssetVariant = { url: entry.url, requires: [] };
+  if (entry.bytes !== undefined) raw.bytes = entry.bytes;
+  if (entry.integrity !== undefined) raw.integrity = entry.integrity;
+  const chosen = selectVariant([...entry.variants, raw], capabilities) ?? raw;
+  return toResolvedAsset(model, chosen);
 }
 
 export interface SceneAssetResolution {
@@ -49,11 +120,19 @@ export interface SceneAssetResolution {
  * are deduplicated (two doors share one download) in first-appearance order; a
  * model the manifest doesn't list is reported in `missing` — the asset analog of
  * the client's `missingScenes`, so "ready" can mean "every asset resolved".
+ *
+ * When `capabilities` is supplied, each entry resolves to the smallest compressed
+ * variant the device can decode (falling back to the raw `url`); omit it for the
+ * raw-only behaviour the pre-compression callers rely on.
  */
 export function resolveSceneAssets(
   scene: Scene,
   manifest: AssetManifest,
+  capabilities?: Iterable<AssetCapability>,
 ): SceneAssetResolution {
+  // Normalise to a Set once: capabilities may be a one-shot iterator, and
+  // resolveEntry consults it per entity.
+  const caps = capabilities === undefined ? undefined : new Set(capabilities);
   const assets: ResolvedAsset[] = [];
   const missing: string[] = [];
   const seen = new Set<string>();
@@ -65,7 +144,7 @@ export function resolveSceneAssets(
       missing.push(entity.model);
       continue;
     }
-    assets.push({ model: entity.model, ...entry });
+    assets.push(resolveEntry(entity.model, entry, caps));
   }
   return { assets, missing };
 }
@@ -126,8 +205,15 @@ export function planPrefetch(args: {
    * with (and deduplicated against) the declared triggers.
    */
   reachable?: Iterable<string>;
+  /**
+   * The device's decoder capabilities. When supplied, prefetched assets resolve to
+   * the same compressed variant the device will fetch at switch time (so the warm
+   * cache matches the real load); omit for the raw-only behaviour.
+   */
+  capabilities?: Iterable<AssetCapability>;
 }): PrefetchPlan {
   const { current, catalog, manifest } = args;
+  const caps = args.capabilities === undefined ? undefined : new Set(args.capabilities);
   const cached = new Set<string>(args.cached ?? []);
   // The on-screen world is loaded, so its assets are cached by definition.
   for (const entity of current.entities) cached.add(entity.model);
@@ -162,7 +248,7 @@ export function planPrefetch(args: {
         missing.push(model);
         continue;
       }
-      prefetch.push({ model, ...entry });
+      prefetch.push(resolveEntry(model, entry, caps));
     }
   }
   return { prefetch, unknownScenes, missing };

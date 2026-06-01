@@ -40,6 +40,13 @@ import type { Vec3 } from "../scene-schema/scene-schema.js";
 /** A transport directive tagged with the room it belongs to. */
 export type RoutedDirective = Directive & { roomId: string };
 
+/**
+ * Default per-room player cap (spec §5.1: 單一 Room 玩家數上限需可設定，建議起始 8–16).
+ * Configurable via {@link RoomRegistryOptions.maxPlayers}; this is the lower end
+ * of the spec's suggested starting range.
+ */
+export const DEFAULT_MAX_PLAYERS = 8;
+
 export interface RoomRegistryOptions {
   /** Initial scene every freshly-created room starts on (its lobby). */
   initialScene?: string;
@@ -47,6 +54,12 @@ export interface RoomRegistryOptions {
   switchTimeoutMs?: number;
   /** Deploy gate forwarded to each room (核可後始可下發); omitted permits every scene. */
   gate?: SceneGate;
+  /**
+   * Max players per room (spec §5.1, 需可設定). A genuinely new joiner is refused
+   * once a room is full; a reconnecting member (already counted) is always
+   * admitted. Defaults to {@link DEFAULT_MAX_PLAYERS} (8).
+   */
+  maxPlayers?: number;
 }
 
 /** Per-room state the registry owns above the single-room logic. */
@@ -66,11 +79,13 @@ export class RoomRegistry {
   private readonly initialScene: string;
   private readonly switchTimeoutMs: number;
   private readonly gate: SceneGate | undefined;
+  private readonly maxPlayers: number;
 
   constructor(options: RoomRegistryOptions = {}) {
     this.initialScene = options.initialScene ?? "lobby";
     this.switchTimeoutMs = options.switchTimeoutMs ?? DEFAULT_SWITCH_TIMEOUT_MS;
     this.gate = options.gate;
+    this.maxPlayers = options.maxPlayers ?? DEFAULT_MAX_PLAYERS;
   }
 
   /** Number of live rooms (an empty room is recycled, so this drops back to 0). */
@@ -111,9 +126,31 @@ export class RoomRegistry {
    * folds a mid-handshake latecomer into any in-flight switch). We append a
    * targeted `roomPhase` so the newcomer learns whether the room is still in its
    * `waiting` lobby and who the host is.
+   *
+   * Player cap (§5.1, 需可設定): a genuinely new joiner is refused with a typed
+   * `roomFull` once the room is at `maxPlayers`, leaving the room untouched. We
+   * check an EXISTING room only — a brand-new room is created lazily by admitting
+   * its first member, so it can never be "full" (and a degenerate `maxPlayers: 0`
+   * can't strand a stale empty room). A reconnecting member (already counted in
+   * `members`) is always re-admitted, since they don't grow the headcount.
    */
   handleJoin(roomId: string, playerId: string, position?: Vec3): RoutedDirective[] {
-    const entry = this.ensureRoom(roomId);
+    const existing = this.rooms.get(roomId);
+    if (
+      existing !== undefined &&
+      !existing.members.has(playerId) &&
+      existing.members.size >= this.maxPlayers
+    ) {
+      return [
+        {
+          roomId,
+          kind: "send",
+          to: playerId,
+          message: { type: "roomFull", room: roomId, capacity: this.maxPlayers },
+        },
+      ];
+    }
+    const entry = existing ?? this.ensureRoom(roomId);
     entry.members.add(playerId);
     if (entry.host === null) entry.host = playerId;
     const directives = this.route(roomId, entry.logic.handleJoin(playerId, position));
@@ -195,6 +232,22 @@ export class RoomRegistry {
     const entry = this.rooms.get(roomId);
     if (entry === undefined) return [];
     return this.route(roomId, entry.logic.handleCannotPrepare(playerId, scene));
+  }
+
+  /**
+   * A player reports a new pose in `roomId` (FR-X4 玩家位置即時同步); delegates to
+   * the room's logic, which applies it authoritatively and re-broadcasts
+   * `playerMoved` to that room's members only (the `roomId` tag scopes it, so a
+   * pose in room A can never leak into room B). Deliberately NOT phase-gated:
+   * position is presence-level, so players see each other moving in the `waiting`
+   * lobby just as in an `active` scene — unlike a scene switch, a move mutates no
+   * shared scene state. No-op `[]` for an unknown room, or for a `move` racing
+   * ahead of (or after) the mover's presence (the update-only `movePlayer`).
+   */
+  handleMove(roomId: string, playerId: string, position: Vec3): RoutedDirective[] {
+    const entry = this.rooms.get(roomId);
+    if (entry === undefined) return [];
+    return this.route(roomId, entry.logic.handleMove(playerId, position));
   }
 
   /**

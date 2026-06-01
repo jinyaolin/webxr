@@ -70,6 +70,21 @@ export class BrowserRoomClient {
     this.changed?.();
   }
 
+  /**
+   * Report the local player's new pose to the server (FR-X4 玩家位置即時同步). The
+   * page throttles this (sampling its camera a few times a second, not per-frame —
+   * spec §3.2 keeps high-frequency sync off the WS path), and the server
+   * re-broadcasts it to the room as `playerMoved` for remote-avatar rendering.
+   */
+  move(position: Vec3): void {
+    this.send(this.logic.move(position));
+  }
+
+  /** Live poses of the other players in the room (FR-X4), for remote-avatar rendering. */
+  get remotePlayers(): ReadonlyMap<string, Vec3> {
+    return this.logic.remotePlayers;
+  }
+
   get currentSceneId(): string | undefined {
     return this.logic.currentSceneId;
   }

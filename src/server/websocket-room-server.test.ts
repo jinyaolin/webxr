@@ -135,6 +135,8 @@ describe("WebSocketRoomServer", () => {
     c1.send({ type: "ready", scene: "room-2" });
     c2.close(); // p2 drops without readying
 
+    // Presence-removal first (FR-X4), then the now-unblocked commit.
+    expect(await c1.next()).toEqual({ type: "playerLeft", playerId: "p2" });
     expect(await c1.next()).toMatchObject({ type: "commitScene", scene: "room-2" });
   });
 
@@ -206,6 +208,48 @@ describe("WebSocketRoomServer", () => {
     });
   });
 
+  it("broadcasts a player's move to every client as playerMoved (FR-X4)", async () => {
+    const port = await start();
+    const c1 = await TestClient.connect(port);
+    const c2 = await TestClient.connect(port);
+
+    c1.send({ type: "join", playerId: "p1" });
+    c2.send({ type: "join", playerId: "p2" });
+    await c1.next(); // welcome
+    await c2.next(); // welcome
+
+    // The position carries no playerId — the server attributes it from the socket
+    // binding — and the authoritative playerMoved goes to everyone, the mover too.
+    c1.send({ type: "move", position: [1, 2, 3] });
+    expect(await c1.next()).toEqual({ type: "playerMoved", playerId: "p1", position: [1, 2, 3] });
+    expect(await c2.next()).toEqual({ type: "playerMoved", playerId: "p1", position: [1, 2, 3] });
+  });
+
+  it("rejects a move from a client that has not joined", async () => {
+    const port = await start();
+    const client = await TestClient.connect(port);
+
+    client.send({ type: "move", position: [1, 2, 3] });
+    expect(await client.next()).toMatchObject({ type: "error", message: "join before move" });
+  });
+
+  it("broadcasts playerLeft to the rest when a player disconnects (FR-X4)", async () => {
+    const port = await start();
+    const c1 = await TestClient.connect(port);
+    const c2 = await TestClient.connect(port);
+
+    c1.send({ type: "join", playerId: "p1" });
+    c2.send({ type: "join", playerId: "p2" });
+    await c1.next(); // welcome
+    await c2.next(); // welcome
+
+    // p2 drops — the remaining client is told to drop p2's remote avatar. The
+    // departing socket is removed from the room map before the broadcast, so the
+    // leave reaches only the survivors, never the leaver.
+    c2.close();
+    expect(await c1.next()).toEqual({ type: "playerLeft", playerId: "p2" });
+  });
+
   it("keeps a reconnected player when their stale socket later closes", async () => {
     const port = await start();
     const first = await TestClient.connect(port);
@@ -227,6 +271,30 @@ describe("WebSocketRoomServer", () => {
     expect(await second.next()).toMatchObject({ type: "worldSet", key: "k", value: 1 });
 
     // p1 is still present exactly once — the stale close did not evict them.
+    const late = await TestClient.connect(port);
+    late.send({ type: "join", playerId: "late" });
+    const welcome = await late.next();
+    const ids = welcome.snapshot.players.map((p: { id: string }) => p.id).sort();
+    expect(ids).toEqual(["late", "p1"]);
+  });
+
+  it("rejects a second join on an already-bound socket", async () => {
+    const port = await start();
+    const client = await TestClient.connect(port);
+    client.send({ type: "join", playerId: "p1" });
+    await client.next(); // welcome
+
+    // A second join on the same (already-bound) socket is rejected — silently
+    // rebinding it to p2 would leave p1 a ghost in the room and double-deliver
+    // every broadcast to this one socket. The socket keeps its p1 identity.
+    client.send({ type: "join", playerId: "p2" });
+    expect(await client.next()).toEqual({ type: "error", message: "already joined" });
+
+    // The socket is still bound as p1 and fully functional.
+    client.send({ type: "intent", primitive: { op: "worldSet", key: "k", value: 1 } });
+    expect(await client.next()).toMatchObject({ type: "worldSet", key: "k", value: 1 });
+
+    // The room holds exactly p1 — no p2 ghost was conjured by the rejected join.
     const late = await TestClient.connect(port);
     late.send({ type: "join", playerId: "late" });
     const welcome = await late.next();

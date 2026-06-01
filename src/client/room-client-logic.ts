@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { TransformSchema, type Scene, type Vec3 } from "../scene-schema/scene-schema.js";
+import { TransformSchema, Vec3Schema, type Scene, type Vec3 } from "../scene-schema/scene-schema.js";
 import { interpretEvent, applyEffects } from "../interpreter/interpret.js";
 import type { RuntimeEvent, SceneRuntime, Command } from "../interpreter/interpret.js";
 import type { XrSceneHost } from "../runtime/fake-scene-runtime.js";
@@ -35,6 +35,12 @@ const SpawnEntitySchema = z.object({
   transform: TransformSchema,
 });
 
+/** A player's presence in the welcome snapshot (FR-X4 / FR-X7): id + live pose. */
+const PlayerPresenceSchema = z.object({
+  id: z.string().min(1),
+  position: Vec3Schema,
+});
+
 /** Inbound server → client messages, validated at the network boundary. */
 export const ServerMessageSchema = z.discriminatedUnion("type", [
   z.object({
@@ -46,6 +52,10 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
         currentScene: z.string().min(1),
         world: z.record(z.string(), WorldValueSchema).optional(),
         entities: z.array(SpawnEntitySchema).optional(),
+        // Present players' live poses (FR-X4): a late-joiner seeds its remote-avatar
+        // map from these so it renders everyone already in the room, not just those
+        // who happen to move after it arrives.
+        players: z.array(PlayerPresenceSchema).optional(),
       })
       .passthrough(),
   }),
@@ -75,6 +85,19 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("worldSet"), key: z.string().min(1), value: WorldValueSchema }),
   SpawnEntitySchema.extend({ type: z.literal("spawn") }),
   z.object({ type: z.literal("despawn"), id: z.string().min(1) }),
+  // Another player's authoritative pose update (FR-X4 玩家位置即時同步). The client
+  // tracks remote poses for avatar rendering; its OWN echo (playerId === self) is
+  // ignored, since the local camera is the source of truth for the local avatar.
+  z.object({ type: z.literal("playerMoved"), playerId: z.string().min(1), position: Vec3Schema }),
+  // A player left the room (FR-X4 presence sync): the inverse of playerMoved. The
+  // client drops their remote pose so the page disposes the avatar. Both the
+  // single-room and multi-room servers broadcast it on disconnect.
+  z.object({ type: z.literal("playerLeft"), playerId: z.string().min(1) }),
+  // A multi-room join was refused because the room is at its player cap (§5.1).
+  // Informational — the join simply didn't take; the client stays unjoined (the
+  // UI can surface "room full"). Single-room servers never send it (no cap), so
+  // the union stays a superset.
+  z.object({ type: z.literal("roomFull"), room: z.string().min(1), capacity: z.number().int() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ]);
 
@@ -92,6 +115,13 @@ export class RoomClientLogic {
   private phase: RoomPhase | undefined;
   /** The room's host playerId from the latest `roomPhase` message (`null` if hostless). */
   private hostPlayer: string | null = null;
+  /**
+   * Live poses of the OTHER players in the room (FR-X4), keyed by playerId — never
+   * including self (the local camera is the source of truth for the local avatar).
+   * Seeded from the welcome snapshot and kept current by `playerMoved` broadcasts;
+   * the page reads it to render remote avatars.
+   */
+  private readonly remote = new Map<string, Vec3>();
 
   constructor(
     private readonly playerId: string,
@@ -118,11 +148,28 @@ export class RoomClientLogic {
     return this.world;
   }
 
+  /** Live poses of the other players in the room (FR-X4) for remote-avatar rendering. */
+  get remotePlayers(): ReadonlyMap<string, Vec3> {
+    return this.remote;
+  }
+
   /** First thing to send once connected: announce presence to the room. */
   join(position?: Vec3): ClientMessage {
     return position === undefined
       ? { type: "join", playerId: this.playerId }
       : { type: "join", playerId: this.playerId, position };
+  }
+
+  /**
+   * Report the local player's new pose to the server (FR-X4 玩家位置即時同步). The
+   * caller is expected to THROTTLE this (the page samples its camera a few times a
+   * second, not per-frame) — spec §3.2 keeps high-frequency position sync off the
+   * WS path; a per-frame firehose would belong on a WebRTC DataChannel (LATER).
+   * The playerId is implicit (the socket binding), so only the position rides the
+   * wire. The server applies it authoritatively and re-broadcasts `playerMoved`.
+   */
+  move(position: Vec3): ClientMessage {
+    return { type: "move", position };
   }
 
   /** Handle one server message: drive the host, return any outbound replies. */
@@ -135,6 +182,13 @@ export class RoomClientLogic {
         // Adopt the authoritative world, then build the scene and replay any
         // entities spawned in it (late join, FR-X7) — only if we hold its assets.
         this.world = { ...(message.snapshot.world ?? {}) };
+        // Seed remote-avatar poses from the snapshot (FR-X4): a late-joiner renders
+        // everyone already present, not just those who move after it arrives. Self
+        // is skipped — the local camera owns the local avatar.
+        this.remote.clear();
+        for (const p of message.snapshot.players ?? []) {
+          if (p.id !== this.playerId) this.remote.set(p.id, p.position);
+        }
         if (this.show(message.snapshot.currentScene)) {
           for (const e of message.snapshot.entities ?? []) {
             this.host.spawn({ id: e.id, model: e.model, transform: e.transform });
@@ -168,6 +222,18 @@ export class RoomClientLogic {
       case "worldSet":
         this.world[message.key] = message.value;
         return [];
+      case "playerMoved":
+        // Track the remote pose for avatar rendering; ignore our own echo (the
+        // server broadcasts to everyone, including the originator).
+        if (message.playerId !== this.playerId) {
+          this.remote.set(message.playerId, message.position);
+        }
+        return [];
+      case "playerLeft":
+        // A player disconnected: forget their pose so the page disposes the
+        // avatar on its next syncRemoteAvatars pass (FR-X4 presence removal).
+        this.remote.delete(message.playerId);
+        return [];
       case "spawn":
         this.host.spawn({ id: message.id, model: message.model, transform: message.transform });
         return [];
@@ -176,10 +242,12 @@ export class RoomClientLogic {
         return [];
       case "abortSwitch":
       case "switchRejected":
+      case "roomFull":
       case "error":
-        // Nothing to undo locally — the room simply never received a commit, so
-        // we stay on the current scene. The rejection is informational (the UI
-        // can surface "that scene isn't approved yet" to whoever requested it).
+        // Nothing to undo locally — the room simply never received a commit (or the
+        // join never took, for `roomFull`), so we stay on the current scene. These
+        // are informational: the UI can surface "that scene isn't approved yet" or
+        // "the room is full" to whoever triggered it.
         return [];
     }
   }

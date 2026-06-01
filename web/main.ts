@@ -1,13 +1,14 @@
 import { XRDevice, metaQuest3 } from "iwer";
 import { SceneView } from "./scene-view.js";
 import { BrowserRoomClient } from "./browser-room-client.js";
-import { GlbMeshFactory } from "./glb-mesh-factory.js";
+import { GlbMeshFactory, configureGlbDecoders } from "./glb-mesh-factory.js";
+import { detectAssetCapabilities } from "./asset-capabilities.js";
 import { GazeTracker } from "../src/interaction/gaze-tracker.js";
 import { AssetLoader, createFetchAssetSource } from "../src/assets/asset-loader.js";
 import { resolveSceneAssets, planPrefetch } from "../src/assets/asset-pipeline.js";
 import type { AssetManifest } from "../src/assets/asset-pipeline.js";
 import type { SceneCatalog } from "../src/client/room-client-logic.js";
-import type { Scene } from "../src/scene-schema/scene-schema.js";
+import type { Scene, Vec3 } from "../src/scene-schema/scene-schema.js";
 
 /**
  * Phase 0 front-end page: the first place the whole stack runs in a real browser.
@@ -70,6 +71,15 @@ const roomTwo: Scene = {
     { id: "floor", model: "floor.glb", transform: { position: [0, -0.6, -1.5], rotation: [0, 0.785, 0], scale: [5, 0.2, 5] } },
     { id: "pedestal", model: "pedestal.glb", transform: { position: [0, -0.1, -1.8], scale: [0.9, 0.5, 0.9] } },
     {
+      // A textured wall mural — the KTX2/Basis (texture) counterpart to the relic's
+      // Draco (geometry) compression. Its glb carries a base-color texture; on a
+      // device with the `ktx2` capability the manifest's ktx2 variant (6% of raw)
+      // is fetched and Babylon transcodes its KTX2/ETC1S texture on the GPU.
+      id: "mural",
+      model: "mural.glb",
+      transform: { position: [1.7, 0.9, -2.6], rotation: [0, -0.5, 0], scale: [1.4, 1.4, 1] },
+    },
+    {
       // Gaze-dwell on the relic for 1s spins it and reveals the hidden rune —
       // both purely presentational, so they run locally (no server round-trip).
       id: "relic",
@@ -94,6 +104,17 @@ const roomTwo: Scene = {
       visible: false,
     },
     {
+      // A floating idol torus — the meshopt (geometry) counterpart to the relic's
+      // Draco (geometry) compression: the OTHER interchangeable geometry codec. Its
+      // glb carries EXT_meshopt_compression; on a device with the `meshopt`
+      // capability (any with WebAssembly) the manifest's meshopt variant (~19% of
+      // raw) is fetched and Babylon's glTF loader auto-decodes it. A torus, not a
+      // sphere, so the two compressed geometries are visually unmistakable.
+      id: "idol",
+      model: "idol.glb",
+      transform: { position: [-1.2, 1.0, -2.4], rotation: [1.2, 0.4, 0], scale: [0.8, 0.8, 0.8] },
+    },
+    {
       id: "door",
       model: "door.glb",
       transform: { position: [-2, 0.9, -2], rotation: [0, 1.2, 0], scale: [1, 1.9, 0.15] },
@@ -116,6 +137,7 @@ const fpsEl = $("fps");
 const gazeEl = $("gaze");
 const playerEl = $("player");
 const missingEl = $("missing");
+const capsEl = $("caps");
 const roomEl = $("room");
 const phaseEl = $("phase");
 const hostEl = $("host");
@@ -139,8 +161,38 @@ const manifest: AssetManifest = {
   "pillar.glb": { url: "/models/pillar.glb" },
   "door.glb": { url: "/models/door.glb" },
   "pedestal.glb": { url: "/models/pedestal.glb" },
-  "relic.glb": { url: "/models/relic.glb" },
+  // The relic is the one model big enough for Draco to genuinely win: the flat
+  // `url`/`bytes` is the raw glb (170KB, universally loadable, no decoder), and
+  // the draco variant (`requires: ["draco"]`, 19.9KB ≈ 12% of raw) is chosen by
+  // `selectVariant` on any device whose detected capabilities include "draco".
+  // The cubes carry no variants — they're tiny, so Draco would only bloat them.
+  "relic.glb": {
+    url: "/models/relic.glb",
+    bytes: 170292,
+    variants: [{ url: "/models/relic.draco.glb", requires: ["draco"], bytes: 19868 }],
+  },
   "rune.glb": { url: "/models/rune.glb" },
+  // The idol is the meshopt (geometry) counterpart to the relic's Draco — the OTHER
+  // interchangeable geometry codec. The flat `url`/`bytes` is the raw glb (170KB,
+  // universally loadable, no decoder), and the meshopt variant (`requires:
+  // ["meshopt"]`, 32KB ≈ 19% of raw) is chosen by `selectVariant` on any device
+  // whose capabilities include "meshopt" (WebAssembly present — its decoder is pure
+  // WASM like Draco). It exercises the second geometry decoder path end-to-end.
+  "idol.glb": {
+    url: "/models/idol.glb",
+    bytes: 170376,
+    variants: [{ url: "/models/idol.meshopt.glb", requires: ["meshopt"], bytes: 32008 }],
+  },
+  // The mural is the texture-compression counterpart: the flat `url`/`bytes` is the
+  // raw PNG-textured glb (643KB, universally loadable, no decoder), and the ktx2
+  // variant (`requires: ["ktx2"]`, 39.6KB ≈ 6% of raw) supercompresses its texture
+  // to KTX2/ETC1S — chosen by `selectVariant` on any device whose capabilities
+  // include "ktx2" (WebAssembly + a GPU compressed-texture target).
+  "mural.glb": {
+    url: "/models/mural.glb",
+    bytes: 643084,
+    variants: [{ url: "/models/mural.ktx2.glb", requires: ["ktx2"], bytes: 39584 }],
+  },
 };
 // Cap the byte cache so it can't grow without bound across many scene switches —
 // the loader holds the downloaded glb ArrayBuffers (kept past parse so a re-skin
@@ -152,10 +204,27 @@ const manifest: AssetManifest = {
 // but the ceiling is in place for real assets. Omit `maxBytes` to go unbounded.
 const ASSET_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 const loader = new AssetLoader(createFetchAssetSource(), { maxBytes: ASSET_CACHE_MAX_BYTES });
+// Point the glb runtime decoders at their files before any glb is parsed: Draco at
+// the self-hosted /draco/* the gen script copied in (offline, version-matched with
+// the installed Babylon), KTX2 + meshopt at Babylon's default CDN — both now
+// genuinely exercised (the mural's ktx2 variant + the idol's meshopt variant). The
+// offline encoders are `basisu` (KTX2) and `meshoptimizer` (meshopt); their runtime
+// decoders are CDN-hosted for now, self-hostable later via @babylonjs/ktx2decoder /
+// meshoptimizer's meshopt_decoder.js. meshopt needs no wiring here — the glTF loader
+// auto-decodes EXT_meshopt_compression via MeshoptCompression.Default.
+configureGlbDecoders();
 const glb = new GlbMeshFactory(loader);
 
 // --- Wire engine + room client ----------------------------------------------
 const view = new SceneView(canvas, glb.factory());
+// Detect which compressed-asset decoders THIS device can actually use (the pure-WASM
+// geometry codecs Draco + meshopt when WebAssembly is present; KTX2/Basis additionally
+// when the GPU exposes a compressed-texture family). The planner is handed these so it
+// fetches the smallest variant the device can decode — the relic's draco encoding + the
+// idol's meshopt encoding here — and the raw glb where it can't. Static for the session:
+// the engine + browser don't change under us.
+const capabilities = detectAssetCapabilities(view.engine);
+capsEl.textContent = capabilities.length === 0 ? "none" : capabilities.join(", ");
 // WS URL follows the PAGE's protocol, so an HTTPS deploy speaks `wss://` — a
 // plain `ws://` from an HTTPS page is blocked as mixed-content (the very reason
 // adb-reverse/localhost was needed for on-device VR; HTTPS removes that need).
@@ -242,7 +311,7 @@ async function warmCurrentScene(): Promise<void> {
   const scene = catalog[sceneId];
   if (scene === undefined) return;
 
-  const { assets } = resolveSceneAssets(scene, manifest);
+  const { assets } = resolveSceneAssets(scene, manifest, capabilities);
   await glb.warmAll(assets, view.scene);
 
   // Re-skin only if still on the same committed scene (a switch may have landed
@@ -250,8 +319,9 @@ async function warmCurrentScene(): Promise<void> {
   // previously drew boxes, without disturbing live presentational state.
   if (client.currentSceneId === sceneId) reskin(scene);
 
-  // Prefetch next reachable scenes so a later switch renders glb immediately.
-  const { prefetch } = planPrefetch({ current: scene, catalog, manifest });
+  // Prefetch next reachable scenes so a later switch renders glb immediately. Pass
+  // the same capabilities so the warmed bytes match the variant the switch fetches.
+  const { prefetch } = planPrefetch({ current: scene, catalog, manifest, capabilities });
   void glb.warmAll(prefetch, view.scene);
 }
 
@@ -260,6 +330,10 @@ async function warmCurrentScene(): Promise<void> {
 let assetScene = client.currentSceneId;
 client.onUpdate = (): void => {
   render();
+  // A `playerMoved` (or a welcome snapshot seeding remote poses) updates the
+  // client's remotePlayers map — reflect it in the avatar markers (FR-X4). This
+  // is event-driven (fires per applied server message), so no per-frame cost.
+  view.syncRemoteAvatars(client.remotePlayers);
   if (client.currentSceneId !== assetScene) {
     assetScene = client.currentSceneId;
     void warmCurrentScene();
@@ -293,6 +367,23 @@ let gazeScene = client.currentSceneId;
 // verification steps); `engine.getFps()` still reflects the real XR frame rate, so
 // remote-inspecting the Quest browser from desktop Chrome shows it live.
 let fpsAccum = 0;
+// Throttle the local head-pose report to ~10 Hz (FR-X4 玩家位置即時同步). The spec
+// keeps high-frequency sync OFF the WS path (§3.2「粗粒度、不可 per-frame 高頻呼叫」;
+// >20 Hz would ride a WebRTC DataChannel — LATER), so we sample a few times a second
+// and only send when the pose actually moved past a small epsilon — the server's
+// movePlayer no-ops an unchanged pose anyway, but skipping it here saves the WS frame.
+let poseAccum = 0;
+let lastSentPose: Vec3 | undefined;
+const POSE_SEND_INTERVAL = 0.1; // seconds (~10 Hz)
+const POSE_EPSILON = 0.01; // metres
+function poseMovedSince(prev: Vec3 | undefined, next: Vec3): boolean {
+  if (prev === undefined) return true;
+  return (
+    Math.abs(prev[0] - next[0]) > POSE_EPSILON ||
+    Math.abs(prev[1] - next[1]) > POSE_EPSILON ||
+    Math.abs(prev[2] - next[2]) > POSE_EPSILON
+  );
+}
 view.scene.onBeforeRenderObservable.add(() => {
   if (client.currentSceneId !== gazeScene) {
     gazeScene = client.currentSceneId;
@@ -305,6 +396,18 @@ view.scene.onBeforeRenderObservable.add(() => {
   if (fpsAccum >= 0.25) {
     fpsAccum = 0;
     fpsEl.textContent = `${Math.round(view.engine.getFps())}`;
+  }
+  // Report the local head pose, throttled + change-gated (see above). The server
+  // re-broadcasts it as `playerMoved`, which every OTHER client renders as a remote
+  // avatar; our own echo is ignored by the client logic (playerId === self).
+  poseAccum += dt;
+  if (poseAccum >= POSE_SEND_INTERVAL) {
+    poseAccum = 0;
+    const pose = view.cameraPosition();
+    if (poseMovedSince(lastSentPose, pose)) {
+      lastSentPose = pose;
+      client.move(pose);
+    }
   }
   for (const event of gaze.update(target, dt)) client.interact(event);
 });

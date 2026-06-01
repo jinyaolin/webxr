@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { RoomRegistry, type RoutedDirective } from "./room-registry.js";
+import { RoomRegistry, DEFAULT_MAX_PLAYERS, type RoutedDirective } from "./room-registry.js";
 import type { ScriptPrimitive } from "../script-primitives/script-primitives.js";
 
 /**
@@ -113,6 +113,7 @@ describe("room isolation & lifecycle", () => {
     expect(reg.handleReady("ghost", "x", "s")).toEqual([]);
     expect(reg.handleCannotPrepare("ghost", "x", "s")).toEqual([]);
     expect(reg.handleIntent("ghost", worldSet("k", 1), 0)).toEqual([]);
+    expect(reg.handleMove("ghost", "x", [1, 2, 3])).toEqual([]);
     expect(reg.handleLeave("ghost", "x")).toEqual([]);
     expect(reg.handleTimeout("ghost", 0)).toEqual([]);
   });
@@ -281,6 +282,80 @@ describe("intent arbitration (active room)", () => {
   });
 });
 
+describe("player cap (§5.1, 需可設定)", () => {
+  it("defaults to 8 and admits exactly that many genuinely-new joiners", () => {
+    expect(DEFAULT_MAX_PLAYERS).toBe(8);
+    const reg = new RoomRegistry();
+    for (let i = 0; i < DEFAULT_MAX_PLAYERS; i++) reg.handleJoin("r", `p${i}`);
+    expect(reg.membersOf("r")).toHaveLength(DEFAULT_MAX_PLAYERS);
+  });
+
+  it("refuses a genuinely-new joiner once full, with a typed roomFull (room untouched)", () => {
+    const reg = new RoomRegistry({ maxPlayers: 2 });
+    reg.handleJoin("r", "alice");
+    reg.handleJoin("r", "bob"); // room now full (cap 2)
+
+    const dirs = reg.handleJoin("r", "carol");
+    expect(dirs).toEqual([
+      {
+        roomId: "r",
+        kind: "send",
+        to: "carol",
+        message: { type: "roomFull", room: "r", capacity: 2 },
+      },
+    ]);
+    // No welcome, no membership growth, host/phase unchanged.
+    expect(hasSendTo(dirs, "carol", "welcome")).toBe(false);
+    expect(reg.membersOf("r")).toEqual(["alice", "bob"]);
+    expect(reg.hostOf("r")).toBe("alice");
+    expect(reg.phaseOf("r")).toBe("waiting");
+  });
+
+  it("always re-admits a reconnecting member, even at capacity", () => {
+    const reg = new RoomRegistry({ maxPlayers: 2 });
+    reg.handleJoin("r", "alice");
+    reg.handleJoin("r", "bob"); // full
+
+    // alice reconnects (already a member) — re-admitted, gets a fresh welcome.
+    const dirs = reg.handleJoin("r", "alice");
+    expect(hasSendTo(dirs, "alice", "welcome")).toBe(true);
+    expect(reg.membersOf("r")).toEqual(["alice", "bob"]);
+  });
+
+  it("a brand-new room can never be full (degenerate maxPlayers: 0 still admits the first)", () => {
+    const reg = new RoomRegistry({ maxPlayers: 0 });
+    const dirs = reg.handleJoin("r", "alice");
+    expect(hasSendTo(dirs, "alice", "welcome")).toBe(true);
+    expect(reg.membersOf("r")).toEqual(["alice"]);
+    // But the (now-existing) room is over its 0 cap, so a second joiner is refused.
+    expect(hasSendTo(reg.handleJoin("r", "bob"), "bob", "roomFull")).toBe(true);
+    expect(reg.membersOf("r")).toEqual(["alice"]);
+  });
+
+  it("frees a slot when a member leaves, re-admitting a new joiner", () => {
+    const reg = new RoomRegistry({ maxPlayers: 2 });
+    reg.handleJoin("r", "alice");
+    reg.handleJoin("r", "bob"); // full
+    expect(hasSendTo(reg.handleJoin("r", "carol"), "carol", "roomFull")).toBe(true);
+
+    reg.handleLeave("r", "bob"); // a slot opens
+    const dirs = reg.handleJoin("r", "carol");
+    expect(hasSendTo(dirs, "carol", "welcome")).toBe(true);
+    expect(reg.membersOf("r")).toEqual(["alice", "carol"]);
+  });
+
+  it("caps each room independently — one full room doesn't block another", () => {
+    const reg = new RoomRegistry({ maxPlayers: 1 });
+    reg.handleJoin("A", "alice"); // A full
+    expect(hasSendTo(reg.handleJoin("A", "bob"), "bob", "roomFull")).toBe(true);
+
+    // A different room is unaffected.
+    const dirs = reg.handleJoin("B", "bob");
+    expect(hasSendTo(dirs, "bob", "welcome")).toBe(true);
+    expect(reg.membersOf("B")).toEqual(["bob"]);
+  });
+});
+
 describe("host reassignment & cross-room isolation", () => {
   it("reassigns the host to another member when the host leaves", () => {
     const reg = new RoomRegistry();
@@ -323,5 +398,49 @@ describe("host reassignment & cross-room isolation", () => {
 
     // A's in-flight switch never touches B's scene.
     expect(reg.currentSceneOf("B")).toBe("lobby");
+  });
+});
+
+describe("player position sync (FR-X4)", () => {
+  it("broadcasts a joined player's move to that room only, tagged with the roomId", () => {
+    const reg = new RoomRegistry();
+    reg.handleJoin("r", "alice");
+
+    const dirs = reg.handleMove("r", "alice", [1, 2, 3]);
+    expect(dirs).toEqual([
+      {
+        roomId: "r",
+        kind: "broadcast",
+        message: { type: "playerMoved", playerId: "alice", position: [1, 2, 3] },
+      },
+    ]);
+  });
+
+  it("syncs position in the waiting lobby, not just an active room", () => {
+    const reg = new RoomRegistry();
+    reg.handleJoin("r", "alice"); // still waiting — host hasn't started
+    expect(reg.phaseOf("r")).toBe("waiting");
+
+    // Position is presence-level: players see each other move in the lobby, unlike
+    // a scene switch which the lobby refuses.
+    expect(hasBroadcast(reg.handleMove("r", "alice", [4, 5, 6]), "playerMoved")).toBe(true);
+  });
+
+  it("no-ops a move for a player who never joined (no phantom ghost)", () => {
+    const reg = new RoomRegistry();
+    reg.handleJoin("r", "alice");
+    // The update-only mutator never creates an absent player.
+    expect(reg.handleMove("r", "stranger", [1, 1, 1])).toEqual([]);
+  });
+
+  it("keeps two rooms' position traffic isolated by roomId", () => {
+    const reg = new RoomRegistry();
+    reg.handleJoin("A", "a");
+    reg.handleJoin("B", "b");
+
+    const moveA = reg.handleMove("A", "a", [9, 0, 0]);
+    expect(moveA.every((d) => d.roomId === "A")).toBe(true);
+    // A move in A carries no traffic tagged for B.
+    expect(moveA.some((d) => d.roomId === "B")).toBe(false);
   });
 });

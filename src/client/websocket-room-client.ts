@@ -51,6 +51,19 @@ export class WebSocketRoomClient {
     for (const out of this.logic.interact(event)) this.send(out);
   }
 
+  /**
+   * Report the local player's new pose to the server (FR-X4). The caller throttles
+   * this (a few/sec, not per-frame); the server re-broadcasts it as `playerMoved`.
+   */
+  move(position: Vec3): void {
+    this.send(this.logic.move(position));
+  }
+
+  /** Live poses of the other players in the room (FR-X4), for remote-avatar rendering. */
+  get remotePlayers(): ReadonlyMap<string, Vec3> {
+    return this.logic.remotePlayers;
+  }
+
   get currentSceneId(): string | undefined {
     return this.logic.currentSceneId;
   }

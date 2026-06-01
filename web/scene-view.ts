@@ -4,10 +4,19 @@ import {
   ArcRotateCamera,
   Vector3,
   HemisphericLight,
+  MeshBuilder,
+  StandardMaterial,
+  Color3,
 } from "@babylonjs/core";
-import type { WebXRDefaultExperience, WebXRDefaultExperienceOptions, Node } from "@babylonjs/core";
+import type {
+  WebXRDefaultExperience,
+  WebXRDefaultExperienceOptions,
+  Node,
+  Mesh,
+} from "@babylonjs/core";
 import { BabylonSceneRuntime } from "../src/runtime/babylon-scene-runtime.js";
 import type { EntityMeshFactory } from "../src/runtime/babylon-scene-runtime.js";
+import type { Vec3 } from "../src/scene-schema/scene-schema.js";
 
 /**
  * The on-device half of the `XrSceneHost` seam: a real WebGL/WebXR Babylon stack
@@ -22,6 +31,8 @@ export class SceneView {
   readonly runtime: BabylonSceneRuntime;
   private xr: WebXRDefaultExperience | undefined;
   private sessionActive = false;
+  /** One marker mesh per remote playerId (FR-X4 remote-avatar rendering). */
+  private readonly avatars = new Map<string, Mesh>();
 
   constructor(canvas: HTMLCanvasElement, meshFactory?: EntityMeshFactory) {
     this.engine = new Engine(canvas, true, { preserveDrawingBuffer: true, stencil: true });
@@ -68,6 +79,51 @@ export class SceneView {
       if (typeof entityId === "string") return entityId;
     }
     return undefined;
+  }
+
+  /**
+   * The active camera's world position as a Vec3 — the local player's head pose.
+   * The page samples this throttled (a few Hz, NOT per-frame: spec §3.2 keeps
+   * high-frequency sync off the WS path) and reports it to the server as a `move`
+   * (FR-X4). Works for both the desktop `ArcRotateCamera` (its computed orbit
+   * position) and the in-VR `WebXRCamera` (the real head position).
+   */
+  cameraPosition(): Vec3 {
+    const camera = this.scene.activeCamera;
+    if (camera === null) return [0, 0, 0];
+    const p = camera.position;
+    return [p.x, p.y, p.z];
+  }
+
+  /**
+   * Render the other players as simple avatar markers (FR-X4 remote-avatar
+   * rendering), driven from the client's `remotePlayers` pose map: create a
+   * sphere on first sight, move it on update, dispose it when a player drops out
+   * of the map. Presentation only — these markers are NOT runtime entities (no
+   * `metadata.entityId` tag), so head-gaze never resolves to them and a scene
+   * switch (which disposes entity meshes) leaves them untouched, mirroring how
+   * remote avatars belong to presence, not the scene graph.
+   */
+  syncRemoteAvatars(poses: ReadonlyMap<string, Vec3>): void {
+    // Dispose markers for players no longer present.
+    for (const [id, mesh] of this.avatars) {
+      if (!poses.has(id)) {
+        mesh.dispose();
+        this.avatars.delete(id);
+      }
+    }
+    // Create-or-move a marker for each remote pose.
+    for (const [id, pose] of poses) {
+      let mesh = this.avatars.get(id);
+      if (mesh === undefined) {
+        mesh = MeshBuilder.CreateSphere(`avatar:${id}`, { diameter: 0.4 }, this.scene);
+        const material = new StandardMaterial(`avatar-mat:${id}`, this.scene);
+        material.emissiveColor = new Color3(0.2, 0.7, 0.9);
+        mesh.material = material;
+        this.avatars.set(id, mesh);
+      }
+      mesh.position.set(pose[0], pose[1], pose[2]);
+    }
   }
 
   /** Whether an immersive-vr session can be entered (true under IWER / on Quest). */

@@ -14,13 +14,19 @@
     "verify": "npm run typecheck && npm run typecheck:web && npm run test && npm run test:browser",
     "dev:web": "vite web --port 5191 --strictPort",
     "dev:server": "vite-node web/dev-server.ts",
-    "gen:models": "node web/gen-models.mjs"
+    "gen:models": "node web/gen-models.mjs && node web/gen-compressed.mjs"
   },
   "devDependencies": {
+    "@gltf-transform/core": "^4.3.0",
+    "@gltf-transform/extensions": "^4.3.0",
+    "@gltf-transform/functions": "^4.3.0",
+    "@types/pg": "^8.20.0",
     "@types/ws": "^8.18.1",
     "@vitest/browser": "^2.1.9",
     "@vitest/coverage-v8": "^2.1.8",
+    "draco3dgltf": "^1.5.7",
     "iwer": "^2.2.1",
+    "meshoptimizer": "^1.1.1",
     "playwright": "^1.60.0",
     "typescript": "^5.7.2",
     "vite": "^5.4.21",
@@ -29,6 +35,9 @@
   "dependencies": {
     "@babylonjs/core": "^7.54.3",
     "@babylonjs/loaders": "^7.54.3",
+    "jose": "^6.2.3",
+    "pg": "^8.21.0",
+    "pino": "^9.14.0",
     "ws": "^8.21.0",
     "zod": "^3.24.1"
   },

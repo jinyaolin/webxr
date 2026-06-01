@@ -112,6 +112,15 @@ describe("RoomClientLogic", () => {
     expect(host.getEntity("door")).toBeDefined();
   });
 
+  it("treats a roomFull refusal as purely informational (stays put, no reply)", () => {
+    const { host, client } = make();
+    client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+    // A multi-room cap refusal (§5.1): parse and no-op — the join simply didn't take.
+    expect(client.receive({ type: "roomFull", room: "A", capacity: 8 })).toEqual([]);
+    expect(client.currentSceneId).toBe("room-1");
+    expect(host.getEntity("door")).toBeDefined();
+  });
+
   it("adopts the room's lobby phase and host from a roomPhase message", () => {
     const { client } = make();
     // Nothing seen yet → undefined phase, no host.
@@ -304,5 +313,88 @@ describe("RoomClientLogic", () => {
     const { client } = make();
     client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
     expect(client.dispatchScript({ commands: [], intents: [] })).toEqual([]);
+  });
+
+  describe("player position sync (FR-X4)", () => {
+    it("reports the local pose to the server with a move message", () => {
+      const { client } = make();
+      // Only the position rides the wire — the playerId is the socket binding.
+      expect(client.move([1, 2, 3])).toEqual({ type: "move", position: [1, 2, 3] });
+    });
+
+    it("tracks a remote player's pose from a playerMoved broadcast", () => {
+      const { client } = make();
+      client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+      expect(client.remotePlayers.size).toBe(0);
+      expect(client.receive({ type: "playerMoved", playerId: "p2", position: [4, 5, 6] })).toEqual([]);
+      expect(client.remotePlayers.get("p2")).toEqual([4, 5, 6]);
+      // A later move overwrites the prior pose for that player.
+      client.receive({ type: "playerMoved", playerId: "p2", position: [7, 8, 9] });
+      expect(client.remotePlayers.get("p2")).toEqual([7, 8, 9]);
+    });
+
+    it("ignores its own pose echo (the broadcast goes to everyone, including us)", () => {
+      const { client } = make();
+      client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+      // The server broadcasts our own move back to us; the local camera is the
+      // source of truth for the local avatar, so we never store self in `remote`.
+      client.receive({ type: "playerMoved", playerId: "p1", position: [9, 9, 9] });
+      expect(client.remotePlayers.has("p1")).toBe(false);
+      expect(client.remotePlayers.size).toBe(0);
+    });
+
+    it("seeds remote poses from a welcome snapshot, excluding self", () => {
+      const { client } = make();
+      client.receive({
+        type: "welcome",
+        snapshot: {
+          currentScene: "room-1",
+          players: [
+            { id: "p1", position: [0, 0, 0] }, // self — skipped
+            { id: "p2", position: [1, 0, 0] },
+            { id: "p3", position: [2, 0, 0] },
+          ],
+        },
+      });
+      expect(client.remotePlayers.has("p1")).toBe(false);
+      expect(client.remotePlayers.get("p2")).toEqual([1, 0, 0]);
+      expect(client.remotePlayers.get("p3")).toEqual([2, 0, 0]);
+      expect(client.remotePlayers.size).toBe(2);
+    });
+
+    it("re-seeds remote poses on each welcome (a reconnect snapshot is authoritative)", () => {
+      const { client } = make();
+      client.receive({ type: "playerMoved", playerId: "p2", position: [1, 1, 1] });
+      // A fresh welcome (e.g. reconnect) replaces the remote map wholesale — stale
+      // poses from before the drop must not linger.
+      client.receive({
+        type: "welcome",
+        snapshot: { currentScene: "room-1", players: [{ id: "p3", position: [5, 5, 5] }] },
+      });
+      expect(client.remotePlayers.has("p2")).toBe(false);
+      expect(client.remotePlayers.get("p3")).toEqual([5, 5, 5]);
+    });
+
+    it("drops a remote pose on a playerLeft broadcast (presence removal)", () => {
+      const { client } = make();
+      client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+      client.receive({ type: "playerMoved", playerId: "p2", position: [4, 5, 6] });
+      expect(client.remotePlayers.has("p2")).toBe(true);
+      // The player disconnected — the page disposes the avatar once the pose is gone.
+      expect(client.receive({ type: "playerLeft", playerId: "p2" })).toEqual([]);
+      expect(client.remotePlayers.has("p2")).toBe(false);
+      expect(client.remotePlayers.size).toBe(0);
+    });
+
+    it("ignores a playerLeft for an unknown player (no throw, no change)", () => {
+      const { client } = make();
+      client.receive({ type: "welcome", snapshot: { currentScene: "room-1" } });
+      client.receive({ type: "playerMoved", playerId: "p2", position: [1, 1, 1] });
+      // A playerLeft we have no pose for (e.g. our own echo, or one we never saw
+      // move) is a harmless no-op — the map is unchanged.
+      expect(client.receive({ type: "playerLeft", playerId: "ghost" })).toEqual([]);
+      expect(client.remotePlayers.get("p2")).toEqual([1, 1, 1]);
+      expect(client.remotePlayers.size).toBe(1);
+    });
   });
 });

@@ -108,6 +108,33 @@ export function removePlayer(session: RoomSession, playerId: string): RoomSessio
 }
 
 /**
+ * Move an EXISTING player to a new position (FR-X4 玩家位置即時同步). Deliberately
+ * update-only — unlike `addPlayer` it never creates an absent player: a `move`
+ * arriving for someone who hasn't `join`ed (raced ahead of their presence, or
+ * after they left) is a no-op rather than a phantom ghost in the session. No-op
+ * (same ref) too if the position is unchanged, so an idle client re-sending its
+ * pose neither bumps the revision nor triggers a redundant broadcast. A real move
+ * bumps the revision so a late-joiner's snapshot carries every player's live pose.
+ */
+export function movePlayer(
+  session: RoomSession,
+  playerId: string,
+  position: Vec3,
+): RoomSession {
+  const existing = session.players[playerId];
+  if (existing === undefined) return session;
+  if (sameVec3(existing.position, position)) return session;
+  return {
+    ...session,
+    players: {
+      ...session.players,
+      [playerId]: { id: playerId, position: [position[0], position[1], position[2]] },
+    },
+    revision: session.revision + 1,
+  };
+}
+
+/**
  * Switch the room's authoritative scene. No-op (same ref) if already there.
  * A real switch clears the runtime-spawned entities: the incoming scene starts
  * from its own declared content, so a late-joiner's snapshot never carries

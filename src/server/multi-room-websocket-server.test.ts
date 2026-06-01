@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { WebSocket } from "ws";
 import { MultiRoomWebSocketServer } from "./multi-room-websocket-server.js";
+import { MemoryLogger } from "../observability/logger.js";
 
 /**
  * Integration tests over REAL `ws` sockets on an ephemeral port (the tier between
@@ -166,6 +167,42 @@ describe("MultiRoomWebSocketServer", () => {
     expect(await c2.next()).toMatchObject({ type: "worldSet", key: "score", value: 7 });
   });
 
+  it("broadcasts a player's move as playerMoved to same-room members (FR-X4)", async () => {
+    const port = await start();
+    const c1 = await TestClient.connect(port);
+    const c2 = await TestClient.connect(port);
+    await join(c1, "A", "p1");
+    await join(c2, "A", "p2");
+
+    // Position sync needs no `start` — it works in the waiting lobby too. p1 moves;
+    // both members (including the originator) see the authoritative playerMoved.
+    c1.send({ type: "move", position: [1, 2, 3] });
+    expect(await c1.next()).toEqual({ type: "playerMoved", playerId: "p1", position: [1, 2, 3] });
+    expect(await c2.next()).toEqual({ type: "playerMoved", playerId: "p1", position: [1, 2, 3] });
+  });
+
+  it("broadcasts playerLeft to same-room members only on disconnect (FR-X4)", async () => {
+    const port = await start();
+    const a1 = await TestClient.connect(port);
+    const a2 = await TestClient.connect(port);
+    const b1 = await TestClient.connect(port);
+    await join(a1, "A", "pa1"); // host of A
+    await join(a2, "A", "pa2");
+    await join(b1, "B", "pb1"); // host of a different room
+
+    // pa2 (a non-host) drops from room A — the remaining room-A member is told to
+    // drop the avatar. No host reassignment (pa2 wasn't host), so playerLeft is the
+    // only message room A sees.
+    a2.close();
+    expect(await a1.next()).toEqual({ type: "playerLeft", playerId: "pa2" });
+
+    // If the leave had leaked into room B, FIFO delivery means b1 would see the
+    // playerLeft BEFORE its own move echo. b1 seeing its own move first proves no
+    // cross-room leak.
+    b1.send({ type: "move", position: [9, 9, 9] });
+    expect(await b1.next()).toEqual({ type: "playerMoved", playerId: "pb1", position: [9, 9, 9] });
+  });
+
   it("keeps room A's broadcasts from ever reaching room B", async () => {
     const port = await start();
     const a = await TestClient.connect(port);
@@ -224,6 +261,8 @@ describe("MultiRoomWebSocketServer", () => {
     await join(c2, "A", "p2");
 
     c1.close(); // host leaves
+    // Presence-removal first (FR-X4), then the host reassignment roomPhase.
+    expect(await c2.next()).toEqual({ type: "playerLeft", playerId: "p1" });
     expect(await c2.next()).toMatchObject({ type: "roomPhase", phase: "waiting", host: "p2" });
     await waitFor(() => server.hostOf("A") === "p2");
   });
@@ -279,6 +318,67 @@ describe("MultiRoomWebSocketServer", () => {
     expect(await client.next()).toMatchObject({ type: "welcome" });
   });
 
+  it("refuses an over-cap join with roomFull and rolls back the socket binding", async () => {
+    // Construct directly with a cap of 1 (the `start` helper only forwards timeout).
+    server = new MultiRoomWebSocketServer({ initialScene: "lobby", maxPlayers: 1 });
+    await server.ready;
+    const port = server.port;
+
+    const p1 = await TestClient.connect(port);
+    await join(p1, "A", "p1"); // room A now full (cap 1); p1 is host
+
+    const carol = await TestClient.connect(port);
+    carol.send({ type: "join", roomId: "A", playerId: "carol" });
+    expect(await carol.next()).toMatchObject({ type: "roomFull", room: "A", capacity: 1 });
+
+    // The room's broadcasts must NOT reach the refused socket — its optimistic
+    // binding was rolled back. p1 starts the room (a room-A broadcast).
+    p1.send({ type: "start" });
+    expect(await p1.next()).toMatchObject({ type: "roomPhase", phase: "active", host: "p1" });
+
+    // carol is unbound: a follow-up action errors with "join before …" rather than
+    // surfacing a leaked roomPhase broadcast — which, by FIFO, would have arrived
+    // first had the binding lingered. Getting the error proves no leak + rollback.
+    carol.send({ type: "ready", scene: "room-2" });
+    expect(await carol.next()).toMatchObject({ type: "error", message: "join before ready" });
+
+    // The room itself is unaffected: still just p1, who could still drive a switch.
+    expect(server.hostOf("A")).toBe("p1");
+    expect(server.phaseOf("A")).toBe("active");
+  });
+
+  it("rejects a second join on an already-bound socket (no cross-room leak)", async () => {
+    const port = await start();
+    const p1 = await TestClient.connect(port);
+    const p2 = await TestClient.connect(port);
+    await join(p1, "A", "p1"); // host of room A
+    await join(p2, "B", "p2"); // host of room B (separate socket)
+
+    // p1's live socket tries to ALSO join room B. Were it silently rebound, the
+    // socket would linger in room A's map (room A traffic would leak to it) AND be
+    // added to room B's map (room B traffic would leak to it) — a two-way breach.
+    // The guard rejects it; the socket keeps its room-A identity.
+    p1.send({ type: "join", roomId: "B", playerId: "p1b" });
+    expect(await p1.next()).toEqual({ type: "error", message: "already joined" });
+
+    // Provoke a room-B broadcast (p2 starts B). Awaiting p2's own roomPhase proves
+    // the server has dispatched the broadcast to every room-B member.
+    p2.send({ type: "start" });
+    expect(await p2.next()).toMatchObject({ type: "roomPhase", phase: "active", host: "p2" });
+
+    // Now p1 acts in room A. If p1's socket had leaked into room B, p2's roomPhase
+    // would already be queued on it and — by FIFO — arrive BEFORE p1's own room-A
+    // roomPhase. p1 seeing its OWN roomPhase first proves room B never reached it.
+    p1.send({ type: "start" });
+    expect(await p1.next()).toMatchObject({ type: "roomPhase", phase: "active", host: "p1" });
+
+    // The rejected join created nothing: room B still holds only p2, p1 still hosts
+    // A, and no third room was conjured.
+    expect(server.hostOf("B")).toBe("p2");
+    expect(server.hostOf("A")).toBe("p1");
+    expect(server.roomCount).toBe(2);
+  });
+
   it("folds a mid-handshake latecomer into the in-flight switch", async () => {
     const port = await start();
     const c1 = await TestClient.connect(port);
@@ -308,5 +408,99 @@ describe("MultiRoomWebSocketServer", () => {
     c3.send({ type: "ready", scene: "room-2" });
     expect(await c3.next()).toMatchObject({ type: "commitScene", scene: "room-2" });
     expect(server.currentSceneOf("A")).toBe("room-2");
+  });
+
+  it("emits structured boundary logs through an injected logger", async () => {
+    // The pure brains never log; only this transport boundary does — and only
+    // when a sink is wired in. Inject a MemoryLogger and assert the lifecycle.
+    const mem = new MemoryLogger();
+    server = new MultiRoomWebSocketServer({ initialScene: "lobby", logger: mem });
+    await server.ready;
+    const port = server.port;
+
+    // `server.listening` fires during `ready`.
+    expect(mem.withEvent("server.listening")[0]).toMatchObject({
+      level: "info",
+      fields: { port },
+    });
+
+    const c1 = await TestClient.connect(port);
+    await join(c1, "A", "p1");
+    expect(mem.withEvent("player.join")).toEqual([
+      { level: "info", event: "player.join", fields: { room: "A", player: "p1" } },
+    ]);
+
+    // Malformed bytes are logged as a rejected message at the boundary.
+    c1.sendRaw("{ not valid json");
+    await c1.next(); // error reply
+    expect(mem.withEvent("message.rejected")[0]).toMatchObject({
+      level: "warn",
+      fields: { reason: "invalid_json" },
+    });
+
+    // The per-joiner waiting roomPhase is a directed send (not logged); only the
+    // host's start broadcast surfaces as a `room.phase` log.
+    expect(mem.withEvent("room.phase")).toHaveLength(0);
+    c1.send({ type: "start" });
+    await c1.next(); // roomPhase active
+    expect(mem.withEvent("room.phase")[0]).toMatchObject({
+      level: "info",
+      fields: { room: "A", phase: "active", host: "p1" },
+    });
+
+    // Drive the single-player handshake to a commit; prepare is debug, commit info.
+    c1.send({ type: "requestSwitch", toScene: "room-2" });
+    await c1.next(); // prepareScene
+    c1.send({ type: "ready", scene: "room-2" });
+    await c1.next(); // commitScene
+    expect(mem.withEvent("scene.prepare")[0]).toMatchObject({
+      level: "debug",
+      fields: { room: "A", scene: "room-2" },
+    });
+    expect(mem.withEvent("scene.commit")[0]).toMatchObject({
+      level: "info",
+      fields: { room: "A", scene: "room-2" },
+    });
+
+    // Closing the socket logs the leave.
+    c1.close();
+    await waitFor(() => mem.withEvent("player.leave").length === 1);
+    expect(mem.withEvent("player.leave")[0]).toMatchObject({
+      fields: { room: "A", player: "p1" },
+    });
+  });
+
+  it("logs an over-cap join as a warn-level refusal, and a reconnect as such", async () => {
+    const mem = new MemoryLogger();
+    server = new MultiRoomWebSocketServer({ initialScene: "lobby", maxPlayers: 1, logger: mem });
+    await server.ready;
+    const port = server.port;
+
+    const p1 = await TestClient.connect(port);
+    await join(p1, "A", "p1"); // room A now full (cap 1)
+
+    // A reconnect for the existing member is logged as a reconnect (and re-admitted).
+    const p1again = await TestClient.connect(port);
+    p1again.send({ type: "join", roomId: "A", playerId: "p1" });
+    await p1again.next(); // welcome
+    await p1again.next(); // roomPhase
+    expect(mem.withEvent("player.reconnect")[0]).toMatchObject({
+      level: "info",
+      fields: { room: "A", player: "p1" },
+    });
+
+    // A genuinely-new joiner at capacity is refused (warn), and logs no join.
+    const carol = await TestClient.connect(port);
+    carol.send({ type: "join", roomId: "A", playerId: "carol" });
+    await carol.next(); // roomFull
+    expect(mem.withEvent("player.refused")[0]).toMatchObject({
+      level: "warn",
+      fields: { room: "A", player: "carol", reason: "room_full" },
+    });
+    // The refused joiner never produces a `player.join` (a reconnect, which is a
+    // re-admit, legitimately does — so p1 appears, carol never).
+    const joined = mem.withEvent("player.join").map((r) => r.fields.player);
+    expect(joined).not.toContain("carol");
+    expect(joined).toContain("p1");
   });
 });
